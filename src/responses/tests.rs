@@ -4345,6 +4345,255 @@ fn streaming_preserves_whitespace_chunks_and_cleans_after_think_split() {
 }
 
 #[test]
+fn leading_whitespace_before_tool_call_does_not_create_message_item() {
+    let mut stream = ResponsesStream::new("resp_leading_tool".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "reasoning_content": "thinking",
+                "content": "\n \t"
+            },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": { "name": "lookup", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    assert_eq!(
+        named_events(&events, "response.output_text.delta"),
+        Vec::<Value>::new()
+    );
+    let completed = terminal_response(&events, "response.completed");
+    assert!(completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "message"));
+}
+
+#[test]
+fn tool_call_discards_pending_leading_whitespace_before_later_text() {
+    let mut stream = ResponsesStream::new("resp_tool_then_text".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "\n " },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": { "name": "lookup", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": null
+        }]
+    })));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "answer" },
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let deltas = named_events(&events, "response.output_text.delta")
+        .into_iter()
+        .filter_map(|event| event["delta"].as_str().map(str::to_string))
+        .collect::<String>();
+    assert_eq!(deltas, "answer");
+    let completed = terminal_response(&events, "response.completed");
+    let text = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(text, "answer");
+}
+
+#[test]
+fn whitespace_only_content_does_not_create_message_item() {
+    let mut stream = ResponsesStream::new("resp_whitespace_only".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "\n \t" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    assert_eq!(
+        named_events(&events, "response.output_text.delta"),
+        Vec::<Value>::new()
+    );
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(completed["response"]["output"], json!([]));
+}
+
+#[test]
+fn whitespace_after_inline_reasoning_does_not_create_message_item() {
+    let mut stream = ResponsesStream::new("resp_think_tail".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "<think>reasoning</think>\n  " },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    assert_eq!(
+        named_events(&events, "response.output_text.delta"),
+        Vec::<Value>::new()
+    );
+    let completed = terminal_response(&events, "response.completed");
+    assert!(completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "message"));
+}
+
+#[test]
+fn cleaner_whitespace_before_visible_text_does_not_create_message_item() {
+    let cleaner: ResponseCleaner = Arc::new(|_| "\n ".to_string());
+    let mut stream = ResponsesStream::with_shape_and_cleaner(
+        "resp_cleaner_whitespace".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        Some(cleaner),
+    );
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "secret" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    assert_eq!(
+        named_events(&events, "response.output_text.delta"),
+        Vec::<Value>::new()
+    );
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(completed["response"]["output"], json!([]));
+}
+
+#[test]
+fn leading_whitespace_is_kept_once_visible_text_starts() {
+    let mut stream = ResponsesStream::new("resp_leading_text".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "\n  " },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "code\n\n" },
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let deltas = named_events(&events, "response.output_text.delta")
+        .into_iter()
+        .filter_map(|event| event["delta"].as_str().map(str::to_string))
+        .collect::<String>();
+    assert_eq!(deltas, "\n  code\n\n");
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "\n  code\n\n"
+    );
+}
+
+#[test]
+fn whitespace_chunks_after_visible_text_are_preserved() {
+    let mut stream = ResponsesStream::new("resp_trailing_text".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "hello" },
+            "finish_reason": null
+        }]
+    }));
+    for content in ["\n", " ", "\n"] {
+        events.extend(stream.push(&json!({
+            "choices": [{
+                "delta": { "content": content },
+                "finish_reason": null
+            }]
+        })));
+    }
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {},
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let deltas = named_events(&events, "response.output_text.delta")
+        .into_iter()
+        .filter_map(|event| event["delta"].as_str().map(str::to_string))
+        .collect::<String>();
+    assert_eq!(deltas, "hello\n \n");
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "hello\n \n"
+    );
+}
+
+#[test]
+fn pending_leading_whitespace_is_accounted_by_the_stream_budget() {
+    let cleaner: ResponseCleaner = Arc::new(|_| "   ".to_string());
+    let mut stream = ResponsesStream::with_shape_and_cleaner(
+        "resp_pending_budget".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        Some(cleaner),
+    )
+    .with_max_bytes(4);
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "first" },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "second" },
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let failed = terminal_response(&events, "response.failed");
+    assert_eq!(failed["response"]["error"]["code"], "response_too_large");
+    assert_eq!(
+        named_events(&events, "response.output_text.delta"),
+        Vec::<Value>::new()
+    );
+}
+
+#[test]
 fn streaming_refusal_is_translated_to_refusal_events() {
     let mut stream = ResponsesStream::new("resp_refusal".to_string(), "model".to_string());
     let mut events = stream.push(&json!({

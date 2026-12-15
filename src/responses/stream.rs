@@ -56,6 +56,7 @@ pub struct ResponsesStream {
     reasoning: Option<TextTrack>,
     reasoning_pending: String,
     text: Option<TextTrack>,
+    text_pending: String,
     refusal: Option<TextTrack>,
     inline_think: InlineThinkSplitter,
     calls: BTreeMap<usize, CallTrack>,
@@ -105,6 +106,7 @@ impl ResponsesStream {
             reasoning: None,
             reasoning_pending: String::new(),
             text: None,
+            text_pending: String::new(),
             refusal: None,
             inline_think: InlineThinkSplitter::default(),
             calls: BTreeMap::new(),
@@ -124,12 +126,12 @@ impl ResponsesStream {
 
     /// Caps how much translated output the stream keeps in memory.
     ///
-    /// The cap covers text, reasoning and its pending buffer, refusal text,
-    /// tool-call metadata and `extra_content` retained while the response
-    /// streams. Once it is breached the response fails with `response_too_large`,
-    /// because a streaming translation cannot report the output it refused to
-    /// hold. A cap of `0` rejects any retained output. It composes with any
-    /// constructor, for example
+    /// The cap covers text, its pending leading whitespace, reasoning and its
+    /// pending buffer, refusal text, tool-call metadata and `extra_content`
+    /// retained while the response streams. Once it is breached the response
+    /// fails with `response_too_large`, because a streaming translation cannot
+    /// report the output it refused to hold. A cap of `0` rejects any retained
+    /// output. It composes with any constructor, for example
     /// `ResponsesStream::with_shape(..).with_max_bytes(1024 * 1024)`.
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
@@ -253,6 +255,7 @@ impl ResponsesStream {
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 events.extend(self.flush_inline_think());
+                self.text_pending.clear();
                 for call in calls {
                     events.extend(self.tool_delta(call));
                     if self.exceeded_limit() {
@@ -265,6 +268,7 @@ impl ResponsesStream {
                 delta.get("function_call").filter(|value| value.is_object())
             {
                 events.extend(self.flush_inline_think());
+                self.text_pending.clear();
                 let mut call = serde_json::Map::new();
                 if let Some(id) = function_call.get("id") {
                     call.insert("id".to_string(), id.clone());
@@ -673,12 +677,23 @@ impl ResponsesStream {
         if delta.is_empty() {
             return Vec::new();
         }
-        let delta = delta.as_str();
-        let mut events = Vec::new();
         self.account(delta.len());
         if self.exceeded_limit() {
-            return events;
+            return Vec::new();
         }
+        if self.text.is_none() {
+            self.text_pending.push_str(&delta);
+            if self.text_pending.trim().is_empty() {
+                return Vec::new();
+            }
+            let pending = std::mem::take(&mut self.text_pending);
+            return self.text_delta_unaccounted(&pending);
+        }
+        self.text_delta_unaccounted(&delta)
+    }
+
+    fn text_delta_unaccounted(&mut self, delta: &str) -> Vec<Bytes> {
+        let mut events = Vec::new();
         if self.text.is_none() {
             let index = self.next_index;
             self.next_index += 1;
@@ -978,6 +993,7 @@ impl ResponsesStream {
     }
 
     fn finish_text(&mut self) -> Vec<Bytes> {
+        self.text_pending.clear();
         let Some(track) = self.text.take() else {
             return Vec::new();
         };
