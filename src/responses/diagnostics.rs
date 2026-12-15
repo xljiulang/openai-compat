@@ -70,6 +70,14 @@ fn collect_input_items(request: &Value, details: &mut Vec<String>, options: Tran
                     details.push("input.item_degraded:input_file_unsupported".to_string());
                 } else if name == "input_audio" && !options.supports_audio_input() {
                     details.push("input.item_degraded:input_audio_unsupported".to_string());
+                } else if name == "input_image"
+                    && object.get("image_url").is_none_or(Value::is_null)
+                {
+                    if object.get("file_id").and_then(Value::as_str).is_some() {
+                        details.push("input.item_degraded:input_image_file_id".to_string());
+                    } else {
+                        details.push("input.item_degraded:input_image_unavailable".to_string());
+                    }
                 } else if super::request::DEGRADED_INPUT_TYPES.contains(&name) {
                     details.push(format!("input.item_degraded:{name}"));
                 }
@@ -100,6 +108,13 @@ fn collect_content_parts(request: &Value, details: &mut Vec<String>, options: Tr
                 }
                 Some("input_audio") if !options.supports_audio_input() => {
                     details.push("content.part:input_audio_unsupported".to_string());
+                }
+                Some("input_image") if part.get("image_url").is_none_or(Value::is_null) => {
+                    if part.get("file_id").and_then(Value::as_str).is_some() {
+                        details.push("content.part_degraded:input_image_file_id".to_string());
+                    } else {
+                        details.push("content.part_degraded:input_image_unavailable".to_string());
+                    }
                 }
                 Some(name) if HANDLED_CONTENT_PARTS.contains(&name) => {}
                 Some(name) => details.push(format!("content.part:{name}")),

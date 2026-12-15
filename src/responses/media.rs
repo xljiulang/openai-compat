@@ -31,6 +31,9 @@ pub(super) fn extract_tool_output_media(
     media: &mut Vec<Value>,
     options: TranslationOptions,
 ) -> Option<String> {
+    if !contains_tool_media(output, options, 0) {
+        return None;
+    }
     let mut owned = output.clone();
     let mut parts = Vec::new();
     if strip_media(&mut owned, &mut parts, 0, options) == 0 {
@@ -42,6 +45,33 @@ pub(super) fn extract_tool_output_media(
     }));
     media.extend(parts);
     Some(value_to_text(&owned))
+}
+
+fn contains_tool_media(value: &Value, options: TranslationOptions, depth: usize) -> bool {
+    if depth > MAX_MEDIA_DEPTH {
+        return false;
+    }
+    match value {
+        Value::String(text) => {
+            if data_url_image(text).is_some() {
+                return true;
+            }
+            let trimmed = text.trim();
+            (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && serde_json::from_str::<Value>(trimmed)
+                    .is_ok_and(|parsed| contains_tool_media(&parsed, options, depth + 1))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_tool_media(item, options, depth + 1)),
+        Value::Object(object) => {
+            chat_media_part(object, options).is_some()
+                || object
+                    .get("content")
+                    .is_some_and(|content| contains_tool_media(content, options, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Emits queued tool media as a single user message.
@@ -143,7 +173,7 @@ fn chat_media_part(
     }
 }
 
-fn image_url_part(value: &Value) -> Option<Value> {
+pub(super) fn image_url_part(value: &Value) -> Option<Value> {
     let image = match value {
         Value::String(url) => json!({ "url": url }),
         Value::Object(object) => {

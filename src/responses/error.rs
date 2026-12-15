@@ -33,13 +33,16 @@ pub fn normalize_chat_error(value: Option<&Value>) -> ChatErrorInfo {
         };
     };
     let source = value.get("error").unwrap_or(value);
-    let message = source
-        .get("message")
-        .or_else(|| source.get("detail"))
-        .or_else(|| source.get("status_msg"))
-        .or_else(|| source.pointer("/base_resp/status_msg"))
-        .and_then(Value::as_str)
+    let message = ["message", "detail", "status_msg"]
+        .iter()
+        .find_map(|key| source.get(*key).and_then(Value::as_str))
         .map(str::to_string)
+        .or_else(|| {
+            source
+                .pointer("/base_resp/status_msg")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .or_else(|| source.as_str().map(str::to_string))
         .unwrap_or_else(|| {
             serde_json::to_string(source).unwrap_or_else(|_| "Upstream error".to_string())

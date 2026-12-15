@@ -255,82 +255,27 @@ pub fn force_top_level_stream_true(bytes: &[u8]) -> Bytes {
     if bytes[object_start] != b'{' {
         return Bytes::copy_from_slice(bytes);
     }
-    let mut depth = 1usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut index = object_start + 1;
-    let mut closing = None;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'"' => {
-                if depth == 1 {
-                    let key_start = index + 1;
-                    let mut key_end = key_start;
-                    let mut key_escaped = false;
-                    while key_end < bytes.len() {
-                        if key_escaped {
-                            key_escaped = false;
-                        } else if bytes[key_end] == b'\\' {
-                            key_escaped = true;
-                        } else if bytes[key_end] == b'"' {
-                            break;
-                        }
-                        key_end += 1;
-                    }
-                    if key_end < bytes.len() && &bytes[key_start..key_end] == b"stream" {
-                        let mut value_start = key_end + 1;
-                        while value_start < bytes.len()
-                            && (bytes[value_start].is_ascii_whitespace()
-                                || bytes[value_start] == b':')
-                        {
-                            value_start += 1;
-                        }
-                        let mut value_end = value_start;
-                        while value_end < bytes.len() && !matches!(bytes[value_end], b',' | b'}') {
-                            value_end += 1;
-                        }
-                        while value_end > value_start && bytes[value_end - 1].is_ascii_whitespace()
-                        {
-                            value_end -= 1;
-                        }
-                        if &bytes[value_start..value_end] == b"false" {
-                            let mut replaced = Vec::with_capacity(bytes.len().saturating_sub(4));
-                            replaced.extend_from_slice(&bytes[..value_start]);
-                            replaced.extend_from_slice(b"true");
-                            replaced.extend_from_slice(&bytes[value_end..]);
-                            return Bytes::from(replaced);
-                        }
-                        return Bytes::copy_from_slice(bytes);
-                    }
-                }
-                in_string = true;
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    closing = Some(index);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    if depth != 0 {
+    let Some(scan) = top_level_stream_values(bytes, object_start) else {
         return Bytes::copy_from_slice(bytes);
+    };
+    let ranges = scan.ranges;
+    let closing = scan.closing;
+    if !ranges.is_empty() {
+        if ranges
+            .iter()
+            .all(|(start, end)| &bytes[*start..*end] == b"true")
+        {
+            return Bytes::copy_from_slice(bytes);
+        }
+        let mut replaced = Vec::with_capacity(bytes.len());
+        let mut cursor = 0;
+        for (start, end) in ranges {
+            replaced.extend_from_slice(&bytes[cursor..start]);
+            replaced.extend_from_slice(b"true");
+            cursor = end;
+        }
+        replaced.extend_from_slice(&bytes[cursor..]);
+        return Bytes::from(replaced);
     }
     if let Some(closing) = closing {
         let previous = bytes[..closing]
@@ -347,6 +292,129 @@ pub fn force_top_level_stream_true(bytes: &[u8]) -> Bytes {
         return Bytes::from(inserted);
     }
     Bytes::copy_from_slice(bytes)
+}
+
+struct TopLevelStreamValues {
+    ranges: Vec<(usize, usize)>,
+    closing: Option<usize>,
+}
+
+fn top_level_stream_values(bytes: &[u8], object_start: usize) -> Option<TopLevelStreamValues> {
+    let mut ranges = Vec::new();
+    let mut index = object_start + 1;
+    let mut expect_key = true;
+    let mut has_member = false;
+    while index < bytes.len() {
+        index = skip_json_whitespace(bytes, index);
+        if index >= bytes.len() {
+            return None;
+        }
+        if expect_key {
+            if bytes[index] == b'}' && !has_member {
+                return Some(TopLevelStreamValues {
+                    ranges,
+                    closing: Some(index),
+                });
+            }
+            if bytes[index] != b'"' {
+                return None;
+            }
+            let key_end = scan_json_string_end(bytes, index)?;
+            let is_stream = serde_json::from_slice::<String>(&bytes[index..key_end])
+                .is_ok_and(|key| key == "stream");
+            index = skip_json_whitespace(bytes, key_end);
+            if bytes.get(index) != Some(&b':') {
+                return None;
+            }
+            let value_start = skip_json_whitespace(bytes, index + 1);
+            let value_end = scan_json_value_end(bytes, value_start)?;
+            if is_stream {
+                ranges.push((value_start, value_end));
+            }
+            has_member = true;
+            index = value_end;
+            expect_key = false;
+            continue;
+        }
+        match bytes[index] {
+            b',' => {
+                expect_key = true;
+                index += 1;
+            }
+            b'}' => {
+                return Some(TopLevelStreamValues {
+                    ranges,
+                    closing: Some(index),
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return Some(index + 1);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if first == b'"' {
+        return scan_json_string_end(bytes, start);
+    }
+    if first == b'{' || first == b'[' {
+        let mut depth = 1usize;
+        let mut index = start + 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => index = scan_json_string_end(bytes, index)?,
+                b'{' | b'[' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b'}' | b']' => {
+                    depth -= 1;
+                    index += 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        return None;
+    }
+    let mut index = start;
+    while index < bytes.len()
+        && !bytes[index].is_ascii_whitespace()
+        && !matches!(bytes[index], b',' | b'}' | b']')
+    {
+        index += 1;
+    }
+    (index > start).then_some(index)
 }
 
 /// Re-encodes a value after a caller-side mutation.
@@ -374,6 +442,7 @@ struct AggregateChoice {
     content: String,
     content_parts: Vec<Value>,
     reasoning_content: String,
+    refusal: String,
     has_content: bool,
     tool_calls: BTreeMap<usize, AggregateToolCall>,
     legacy_function_call: Option<AggregateToolCall>,
@@ -555,16 +624,14 @@ impl ChatCompletionAccumulator {
                 .and_then(Value::as_str)
                 .filter(|refusal| !refusal.is_empty())
             {
-                state.has_content = true;
-                state.content_parts.push(json!({
-                    "type": "refusal",
-                    "refusal": refusal
-                }));
+                state.refusal.push_str(refusal);
             }
             if let Some(reasoning) = crate::responses::reasoning_text(delta) {
                 state.reasoning_content.push_str(&reasoning);
             }
-            if let Some(function_call) = delta.get("function_call") {
+            if let Some(function_call) =
+                delta.get("function_call").filter(|value| value.is_object())
+            {
                 let legacy = state
                     .legacy_function_call
                     .get_or_insert_with(Default::default);
@@ -572,6 +639,7 @@ impl ChatCompletionAccumulator {
                     legacy.name = name.to_string();
                 }
                 if let Some(arguments) = function_call.get("arguments").and_then(Value::as_str) {
+                    legacy.saw_arguments = true;
                     legacy.arguments.push_str(arguments);
                 }
             }
@@ -681,6 +749,9 @@ impl ChatCompletionAccumulator {
                 if !choice.reasoning_content.is_empty() {
                     message["reasoning_content"] = Value::String(choice.reasoning_content);
                 }
+                if !choice.refusal.is_empty() {
+                    message["refusal"] = Value::String(choice.refusal);
+                }
                 if !choice.tool_calls.is_empty() {
                     let mut calls = Vec::with_capacity(choice.tool_calls.len());
                     for tool in choice.tool_calls.into_values() {
@@ -722,7 +793,8 @@ impl ChatCompletionAccumulator {
                 } else if matches!(
                     choice.finish_reason.as_deref(),
                     Some("tool_calls" | "function_call")
-                ) {
+                ) && choice.legacy_function_call.is_none()
+                {
                     return Err(CompatError::new(
                         ErrorKind::IncompleteStream,
                         "incomplete_stream",
@@ -731,9 +803,33 @@ impl ChatCompletionAccumulator {
                     ));
                 }
                 if let Some(function_call) = choice.legacy_function_call {
+                    if function_call.name.is_empty() {
+                        return Err(CompatError::new(
+                            ErrorKind::Upstream,
+                            "upstream_tool_call_dropped",
+                            "upstream_error",
+                            "upstream function_call is missing its function name",
+                        ));
+                    }
+                    let arguments =
+                        if !function_call.saw_arguments || function_call.arguments.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            if !serde_json::from_str::<Value>(&function_call.arguments)
+                                .is_ok_and(|value| value.is_object())
+                            {
+                                return Err(CompatError::new(
+                                    ErrorKind::Upstream,
+                                    "malformed_tool_call_arguments",
+                                    "upstream_error",
+                                    "upstream function_call arguments are not a JSON object",
+                                ));
+                            }
+                            function_call.arguments
+                        };
                     message["function_call"] = json!({
                         "name": function_call.name,
-                        "arguments": function_call.arguments
+                        "arguments": arguments
                     });
                 }
                 Ok(json!({"index": index, "message": message, "finish_reason": choice.finish_reason}))

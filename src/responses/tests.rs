@@ -4285,6 +4285,347 @@ fn drops_tool_controls_when_no_tool_is_sendable() {
 }
 
 #[test]
+fn streaming_preserves_whitespace_chunks_and_cleans_after_think_split() {
+    let cleaner: ResponseCleaner = Arc::new(|text: &str| text.replace("secret", "redacted"));
+    let mut stream = ResponsesStream::with_shape_and_cleaner(
+        "resp_whitespace".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        Some(cleaner),
+    );
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "hello" },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": " " },
+            "finish_reason": null
+        }]
+    })));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "world" },
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "hello world"
+    );
+
+    let cleaner: ResponseCleaner = Arc::new(|text: &str| text.replace("secret", "redacted"));
+    let mut stream = ResponsesStream::with_shape_and_cleaner(
+        "resp_clean_order".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        Some(cleaner),
+    );
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "<think>secret reasoning</think>\nsecret answer" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["summary"][0]["text"],
+        "secret reasoning"
+    );
+    assert_eq!(
+        completed["response"]["output"][1]["content"][0]["text"],
+        "redacted answer"
+    );
+}
+
+#[test]
+fn streaming_refusal_is_translated_to_refusal_events() {
+    let mut stream = ResponsesStream::new("resp_refusal".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "refusal": "blocked" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    assert_eq!(
+        named_events(&events, "response.refusal.delta")[0]["delta"],
+        "blocked"
+    );
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["type"],
+        "refusal"
+    );
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["refusal"],
+        "blocked"
+    );
+}
+
+#[test]
+fn streaming_legacy_function_call_completes() {
+    let mut stream = ResponsesStream::new("resp_legacy".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "function_call": {
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"README.md\"}"
+                }
+            },
+            "finish_reason": "function_call"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(completed["response"]["output"][0]["type"], "function_call");
+    assert_eq!(completed["response"]["output"][0]["name"], "read_file");
+}
+
+#[test]
+fn error_chunk_terminates_stream_and_blocks_later_chunks() {
+    let mut stream = ResponsesStream::new("resp_error_terminal".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "error": { "message": "upstream failed", "type": "server_error" }
+    }));
+    assert_eq!(named_events(&events, "response.failed").len(), 1);
+    assert_eq!(
+        stream.push(&json!({"choices":[{"delta":{"content":"late"},"finish_reason":"stop"}]})),
+        Vec::<Bytes>::new()
+    );
+    events.extend(stream.finish());
+    assert_eq!(named_events(&events, "response.failed").len(), 1);
+}
+
+#[test]
+fn multiple_choices_are_rejected_in_requests_and_responses() {
+    let request = json!({
+        "model": "model",
+        "input": "hello",
+        "n": 2
+    });
+    let error = responses_to_chat(&request, true).unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(error.param(), Some("n"));
+
+    let chat = json!({
+        "choices": [
+            { "message": { "role": "assistant", "content": "one" }, "finish_reason": "stop" },
+            { "message": { "role": "assistant", "content": "two" }, "finish_reason": "stop" }
+        ]
+    });
+    let error = chat_to_responses(&chat, "model", &ToolShape::default()).unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Upstream);
+    assert_eq!(error.code(), "multiple_choices_unsupported");
+
+    let mut stream = ResponsesStream::new("resp_multi".to_string(), "model".to_string());
+    let events = stream.push(&json!({
+        "choices": [
+            { "index": 0, "delta": { "content": "one" }, "finish_reason": "stop" },
+            { "index": 1, "delta": { "content": "two" }, "finish_reason": "stop" }
+        ]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "multiple_choices_unsupported"
+    );
+}
+
+#[test]
+fn stream_budget_covers_pending_reasoning_and_tool_metadata() {
+    let mut stream =
+        ResponsesStream::new("resp_budget".to_string(), "model".to_string()).with_max_bytes(8);
+    let events = stream.push(&json!({
+        "choices": [{
+            "delta": { "reasoning_content": "          " },
+            "finish_reason": null
+        }]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+
+    let mut stream =
+        ResponsesStream::new("resp_budget_tool".to_string(), "model".to_string()).with_max_bytes(8);
+    let events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_big",
+                    "function": { "name": "read_file", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+
+    let mut stream = ResponsesStream::new("resp_budget_extra".to_string(), "model".to_string())
+        .with_max_bytes(24);
+    let events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "i",
+                    "extra_content": { "blob": "x".repeat(128) },
+                    "function": { "name": "a", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+
+    let mut stream =
+        ResponsesStream::new("resp_budget_zero".to_string(), "model".to_string()).with_max_bytes(0);
+    let events = stream.push(&json!({
+        "choices": [{ "delta": { "content": "x" }, "finish_reason": "stop" }]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+}
+
+#[test]
+fn multimodal_system_content_and_input_image_objects_survive_translation() {
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "message",
+            "role": "developer",
+            "content": [
+                { "type": "input_text", "text": "rules" },
+                { "type": "input_image", "image_url": { "url": "https://example.test/a.png", "detail": "high" } }
+            ]
+        }]
+    });
+    let chat = responses_to_chat(&request, false).unwrap();
+    assert_eq!(chat["messages"][0]["role"], "system");
+    assert_eq!(
+        chat["messages"][0]["content"][1]["image_url"]["url"],
+        "https://example.test/a.png"
+    );
+
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_image", "file_id": "file_123" }]
+        }]
+    });
+    let chat = responses_to_chat(&request, false).unwrap();
+    assert!(chat["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|text| text.contains("file_id")));
+    assert!(ignored_feature_details(&request)
+        .contains(&"content.part_degraded:input_image_file_id".to_string()));
+}
+
+#[test]
+fn tool_search_string_arguments_match_between_streaming_and_non_streaming() {
+    let shape = ToolShape::from_request(&json!({
+        "tools": [{ "type": "tool_search" }]
+    }));
+    let chat = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_search",
+                    "function": {
+                        "name": "openai_compat_tool_search",
+                        "arguments": "mail"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let response = chat_to_responses(&chat, "model", &shape).unwrap();
+    assert_eq!(response["output"][0]["arguments"]["query"], "mail");
+
+    let mut stream =
+        ResponsesStream::with_shape("resp_search".to_string(), "model".to_string(), shape);
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_search",
+                    "function": {
+                        "name": "openai_compat_tool_search",
+                        "arguments": "mail"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    events.extend(stream.finish());
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["arguments"]["query"],
+        "mail"
+    );
+}
+
+#[test]
+fn non_stream_tool_calls_validate_names_and_synthesize_ids() {
+    let missing_name = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{ "function": { "arguments": "{}" } }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let error = chat_to_responses(&missing_name, "model", &ToolShape::default()).unwrap_err();
+    assert_eq!(error.code(), "upstream_tool_call_dropped");
+
+    let missing_id = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{ "function": { "name": "read_file", "arguments": "{}" } }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let response = chat_to_responses(&missing_id, "model", &ToolShape::default()).unwrap();
+    assert_eq!(response["output"][0]["call_id"], "call_0");
+}
+
+#[test]
+fn normalize_chat_error_skips_null_message_fields() {
+    let error = normalize_chat_error(Some(&json!({
+        "message": null,
+        "detail": "bad request"
+    })));
+    assert_eq!(error.message, "bad request");
+}
+
+#[test]
 fn streaming_request_declares_usage_by_default() {
     let request = json!({ "model": "model", "input": "hello" });
 

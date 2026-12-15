@@ -1,4 +1,6 @@
-use super::{gen_id, json, reasoning_text, unix_now, ToolShape, Value};
+use super::{
+    gen_id, json, normalize_tool_search_arguments, reasoning_text, unix_now, ToolShape, Value,
+};
 use crate::CompatError;
 use std::sync::Arc;
 
@@ -52,11 +54,16 @@ pub fn chat_to_responses_with_cleaner(
         .and_then(Value::as_str)
         .filter(|model| !model.is_empty())
         .unwrap_or(model);
-    if let Some(choice) = chat
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-    {
+    let choices = chat.get("choices").and_then(Value::as_array);
+    if choices.is_some_and(|choices| choices.len() > 1) {
+        return Err(CompatError::new(
+            crate::ErrorKind::Upstream,
+            "multiple_choices_unsupported",
+            "upstream_error",
+            "upstream returned multiple choices for a single Responses translation",
+        ));
+    }
+    if let Some(choice) = choices.and_then(|choices| choices.first()) {
         let message = choice.get("message").cloned().unwrap_or_else(|| json!({}));
         finish_reason = choice
             .get("finish_reason")
@@ -132,11 +139,14 @@ pub fn chat_to_responses_with_cleaner(
             }));
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                output.push(translate_tool_call(call, shape)?);
+            for (index, call) in calls.iter().enumerate() {
+                output.push(translate_tool_call(call, shape, index)?);
             }
-        } else if let Some(function_call) = message.get("function_call") {
-            if let Some(item) = translate_legacy_function_call(function_call) {
+        } else if let Some(function_call) = message
+            .get("function_call")
+            .filter(|value| !value.is_null())
+        {
+            if let Some(item) = translate_legacy_function_call(function_call)? {
                 output.push(item);
             }
         }
@@ -203,11 +213,19 @@ fn split_leading_think_block(text: &str) -> (Option<String>, String) {
     )
 }
 
-fn translate_legacy_function_call(function_call: &Value) -> Option<Value> {
-    let name = function_call
+fn translate_legacy_function_call(function_call: &Value) -> Result<Option<Value>, CompatError> {
+    let Some(name) = function_call
         .get("name")
         .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())?;
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(CompatError::new(
+            crate::ErrorKind::Upstream,
+            "upstream_tool_call_dropped",
+            "upstream_error",
+            "upstream function_call is missing its function name",
+        ));
+    };
     let raw_arguments = function_call
         .get("arguments")
         .and_then(Value::as_str)
@@ -218,9 +236,14 @@ fn translate_legacy_function_call(function_call: &Value) -> Option<Value> {
         raw_arguments.to_string()
     };
     if !serde_json::from_str::<Value>(&arguments).is_ok_and(|value| value.is_object()) {
-        return None;
+        return Err(CompatError::new(
+            crate::ErrorKind::Upstream,
+            "malformed_tool_call_arguments",
+            "upstream_error",
+            "upstream function_call arguments are not a JSON object",
+        ));
     }
-    Some(json!({
+    Ok(Some(json!({
         "id": gen_id("fc"),
         "type": "function_call",
         "status": "completed",
@@ -231,29 +254,41 @@ fn translate_legacy_function_call(function_call: &Value) -> Option<Value> {
             .map_or_else(|| gen_id("call"), str::to_string),
         "name": name,
         "arguments": arguments
-    }))
+    })))
 }
 
-pub(super) fn translate_tool_call(call: &Value, shape: &ToolShape) -> Result<Value, CompatError> {
-    let call_id = call
+pub(super) fn translate_tool_call(
+    call: &Value,
+    shape: &ToolShape,
+    index: usize,
+) -> Result<Value, CompatError> {
+    let mut call_id = call
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let name = call
+    if call_id.is_empty() {
+        call_id = format!("call_{index}");
+    }
+    let raw_name = call
         .pointer("/function/name")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if raw_name.is_empty() {
+        return Err(CompatError::new(
+            crate::ErrorKind::Upstream,
+            "upstream_tool_call_dropped",
+            "upstream_error",
+            "upstream tool call is missing its function name",
+        ));
+    }
     let arguments = call
         .pointer("/function/arguments")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (name, namespace) = shape.resolve(name);
+    let (name, namespace) = shape.resolve(raw_name);
     if shape.is_tool_search(&name) {
-        let arguments = serde_json::from_str::<Value>(arguments.trim())
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({ "query": arguments }));
+        let arguments = normalize_tool_search_arguments(arguments);
         return Ok(json!({
             "id": gen_id("tsc"),
             "type": "tool_search_call",

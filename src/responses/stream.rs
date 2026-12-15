@@ -1,6 +1,7 @@
 use super::{
-    custom_tool_input, json, normalize_arguments, normalize_chat_error, usage_to_responses,
-    InlineThinkSplitter, ResponseCleaner, ToolShape, Value,
+    custom_tool_input, json, normalize_arguments, normalize_chat_error,
+    normalize_tool_search_arguments, usage_to_responses, InlineThinkSplitter, ResponseCleaner,
+    ToolShape, Value,
 };
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -55,6 +56,7 @@ pub struct ResponsesStream {
     reasoning: Option<TextTrack>,
     reasoning_pending: String,
     text: Option<TextTrack>,
+    refusal: Option<TextTrack>,
     inline_think: InlineThinkSplitter,
     calls: BTreeMap<usize, CallTrack>,
     completed_call_ids: std::collections::HashSet<String>,
@@ -62,6 +64,7 @@ pub struct ResponsesStream {
     output: Vec<Value>,
     finish_reason: Option<String>,
     usage: Option<Value>,
+    choice_index: Option<usize>,
     failure: Option<Failure>,
     finished: bool,
     cleaner: Option<ResponseCleaner>,
@@ -102,6 +105,7 @@ impl ResponsesStream {
             reasoning: None,
             reasoning_pending: String::new(),
             text: None,
+            refusal: None,
             inline_think: InlineThinkSplitter::default(),
             calls: BTreeMap::new(),
             completed_call_ids: std::collections::HashSet::new(),
@@ -109,6 +113,7 @@ impl ResponsesStream {
             output: Vec::new(),
             finish_reason: None,
             usage: None,
+            choice_index: None,
             failure: None,
             finished: false,
             cleaner,
@@ -119,11 +124,12 @@ impl ResponsesStream {
 
     /// Caps how much translated output the stream keeps in memory.
     ///
-    /// The cap covers the text, reasoning and tool-call arguments retained while
-    /// the response streams. Once it is breached the response fails with
-    /// `response_too_large`, because a streaming translation cannot report the
-    /// output it refused to hold. A cap of `0` rejects any retained output. It
-    /// composes with any constructor, for example
+    /// The cap covers text, reasoning and its pending buffer, refusal text,
+    /// tool-call metadata and `extra_content` retained while the response
+    /// streams. Once it is breached the response fails with `response_too_large`,
+    /// because a streaming translation cannot report the output it refused to
+    /// hold. A cap of `0` rejects any retained output. It composes with any
+    /// constructor, for example
     /// `ResponsesStream::with_shape(..).with_max_bytes(1024 * 1024)`.
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
@@ -132,6 +138,9 @@ impl ResponsesStream {
     }
 
     /// Translates one Chat completion chunk into zero or more Responses SSE events.
+    // A chunk is decoded in a fixed order so metadata, refusal, text, tool calls
+    // and completion markers remain visible in one state-machine pass.
+    #[allow(clippy::too_many_lines)]
     pub fn push(&mut self, chunk: &Value) -> Vec<Bytes> {
         if self.finished {
             return Vec::new();
@@ -175,6 +184,7 @@ impl ResponsesStream {
                 message: error.message,
                 param: error.param,
             });
+            events.extend(self.finish());
             return events;
         }
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
@@ -183,7 +193,38 @@ impl ResponsesStream {
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
             return events;
         };
+        if choices.len() > 1 {
+            self.failure = Some(Failure {
+                error_type: "upstream_error".to_string(),
+                code: "multiple_choices_unsupported".to_string(),
+                message: "upstream returned multiple choices for a single Responses translation"
+                    .to_string(),
+                param: None,
+            });
+            events.extend(self.finish());
+            return events;
+        }
         for choice in choices {
+            let choice_index = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .unwrap_or(0);
+            if let Some(previous) = self.choice_index {
+                if previous != choice_index {
+                    self.failure = Some(Failure {
+                        error_type: "upstream_error".to_string(),
+                        code: "multiple_choices_unsupported".to_string(),
+                        message: "upstream changed choice index for a single Responses translation"
+                            .to_string(),
+                        param: None,
+                    });
+                    events.extend(self.finish());
+                    return events;
+                }
+            } else {
+                self.choice_index = Some(choice_index);
+            }
             let delta = choice.get("delta").unwrap_or(&Value::Null);
             if let Some(reasoning) = self.reasoning_fragment(delta) {
                 events.extend(self.reasoning_text_fragment(&reasoning));
@@ -194,8 +235,16 @@ impl ResponsesStream {
             }
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
-                    let content = clean_text(self.cleaner.as_ref(), content);
-                    events.extend(self.inline_content_delta(&content));
+                    events.extend(self.inline_content_delta(content));
+                    if self.exceeded_limit() {
+                        events.extend(self.finish());
+                        return events;
+                    }
+                }
+            }
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                if !refusal.is_empty() {
+                    events.extend(self.refusal_delta(refusal));
                     if self.exceeded_limit() {
                         events.extend(self.finish());
                         return events;
@@ -212,6 +261,21 @@ impl ResponsesStream {
                     }
                 }
             }
+            if let Some(function_call) =
+                delta.get("function_call").filter(|value| value.is_object())
+            {
+                events.extend(self.flush_inline_think());
+                let mut call = serde_json::Map::new();
+                if let Some(id) = function_call.get("id") {
+                    call.insert("id".to_string(), id.clone());
+                }
+                call.insert("function".to_string(), function_call.clone());
+                events.extend(self.tool_delta(&Value::Object(call)));
+                if self.exceeded_limit() {
+                    events.extend(self.finish());
+                    return events;
+                }
+            }
             if let Some(reason) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
@@ -226,6 +290,7 @@ impl ResponsesStream {
                 events.extend(self.flush_ready_calls());
                 events.extend(self.reasoning_done());
                 events.extend(self.finish_text());
+                events.extend(self.refusal_done());
                 events.extend(self.finish_added_calls());
             }
         }
@@ -249,7 +314,9 @@ impl ResponsesStream {
         let mut events = self.ensure_created();
         events.extend(self.flush_inline_think());
         events.extend(self.reasoning_done());
+        self.reasoning_pending.clear();
         events.extend(self.finish_text());
+        events.extend(self.refusal_done());
         events.extend(self.flush_ready_calls());
         for key in self.calls.keys().copied().collect::<Vec<_>>() {
             let (added, missing_name) = self.calls.get(&key).map_or((true, true), |call| {
@@ -298,7 +365,7 @@ impl ResponsesStream {
                     });
                     break;
                 }
-                if !call.custom && normalize_arguments(&call.arguments).1 {
+                if !call.custom && !call.tool_search && normalize_arguments(&call.arguments).1 {
                     self.failure = Some(Failure {
                         error_type: "upstream_error".to_string(),
                         code: "malformed_tool_call_arguments".to_string(),
@@ -314,7 +381,7 @@ impl ResponsesStream {
         }
         if self.failure.is_none() {
             let calls = std::mem::take(&mut self.calls);
-            events.extend(self.finish_calls(calls.into_values(), incomplete_reason));
+            events.extend(self.finish_calls(calls.into_values()));
         }
         let terminal = if let Some(failure) = self.failure.take() {
             sse_event(
@@ -515,6 +582,13 @@ impl ResponsesStream {
             return Vec::new();
         };
         self.reasoning_pending.clear();
+        let item = json!({
+            "id": track.id,
+            "type": "reasoning",
+            "summary": [{ "type": "summary_text", "text": track.text }]
+        });
+        let terminal = sse_output_item_done(track.index, &item);
+        self.output.push(item);
         vec![
             sse_event(
                 "response.reasoning_summary_text.done",
@@ -536,25 +610,20 @@ impl ResponsesStream {
                     "part": { "type": "summary_text", "text": track.text }
                 }),
             ),
-            sse_event("response.output_item.done", {
-                let item = json!({
-                    "id": track.id,
-                    "type": "reasoning",
-                    "summary": [{ "type": "summary_text", "text": track.text }]
-                });
-                self.output.push(item.clone());
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": track.index,
-                    "item": item
-                })
-            }),
+            terminal,
         ]
     }
 
     fn reasoning_delta(&mut self, delta: &str) -> Vec<Bytes> {
-        let mut events = self.reasoning_start();
         self.account(delta.len());
+        if self.exceeded_limit() {
+            return Vec::new();
+        }
+        self.reasoning_delta_unaccounted(delta)
+    }
+
+    fn reasoning_delta_unaccounted(&mut self, delta: &str) -> Vec<Bytes> {
+        let mut events = self.reasoning_start();
         let track = self
             .reasoning
             .as_mut()
@@ -576,12 +645,16 @@ impl ResponsesStream {
     fn reasoning_text_fragment(&mut self, delta: &str) -> Vec<Bytes> {
         let mut events = Vec::new();
         if self.reasoning.is_none() {
+            self.account(delta.len());
+            if self.exceeded_limit() {
+                return events;
+            }
             self.reasoning_pending.push_str(delta);
             if self.reasoning_pending.trim().is_empty() {
                 return events;
             }
             let pending = std::mem::take(&mut self.reasoning_pending);
-            events.extend(self.reasoning_delta(&pending));
+            events.extend(self.reasoning_delta_unaccounted(&pending));
         } else {
             events.extend(self.reasoning_delta(delta));
         }
@@ -596,7 +669,16 @@ impl ResponsesStream {
     }
 
     fn text_delta(&mut self, delta: &str) -> Vec<Bytes> {
+        let delta = clean_text(self.cleaner.as_ref(), delta);
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        let delta = delta.as_str();
         let mut events = Vec::new();
+        self.account(delta.len());
+        if self.exceeded_limit() {
+            return events;
+        }
         if self.text.is_none() {
             let index = self.next_index;
             self.next_index += 1;
@@ -631,7 +713,6 @@ impl ResponsesStream {
                 }),
             ));
         }
-        self.account(delta.len());
         let track = self.text.as_mut().unwrap();
         track.text.push_str(delta);
         events.push(sse_event(
@@ -645,6 +726,114 @@ impl ResponsesStream {
             }),
         ));
         events
+    }
+
+    fn refusal_start(&mut self) -> Vec<Bytes> {
+        if self.refusal.is_some() {
+            return Vec::new();
+        }
+        let index = self.next_index;
+        self.next_index = self.next_index.saturating_add(1);
+        let id = gen_id("msg");
+        self.refusal = Some(TextTrack {
+            id: id.clone(),
+            index,
+            text: String::new(),
+        });
+        vec![
+            sse_event(
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": {
+                        "id": id,
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": []
+                    }
+                }),
+            ),
+            sse_event(
+                "response.content_part.added",
+                json!({
+                    "type": "response.content_part.added",
+                    "item_id": id,
+                    "output_index": index,
+                    "content_index": 0,
+                    "part": { "type": "refusal", "refusal": "" }
+                }),
+            ),
+        ]
+    }
+
+    fn refusal_delta(&mut self, delta: &str) -> Vec<Bytes> {
+        self.account(delta.len());
+        if self.exceeded_limit() {
+            return Vec::new();
+        }
+        let mut events = self.refusal_start();
+        let track = self
+            .refusal
+            .as_mut()
+            .expect("refusal_start must create a track");
+        track.text.push_str(delta);
+        events.push(sse_event(
+            "response.refusal.delta",
+            json!({
+                "type": "response.refusal.delta",
+                "item_id": track.id,
+                "output_index": track.index,
+                "content_index": 0,
+                "delta": delta
+            }),
+        ));
+        events
+    }
+
+    fn refusal_done(&mut self) -> Vec<Bytes> {
+        let Some(track) = self.refusal.take() else {
+            return Vec::new();
+        };
+        let item = json!({
+            "id": track.id,
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{
+                "type": "refusal",
+                "refusal": track.text
+            }]
+        });
+        let terminal = sse_output_item_done(track.index, &item);
+        self.output.push(item);
+        vec![
+            sse_event(
+                "response.refusal.done",
+                json!({
+                    "type": "response.refusal.done",
+                    "item_id": track.id,
+                    "output_index": track.index,
+                    "content_index": 0,
+                    "refusal": track.text
+                }),
+            ),
+            sse_event(
+                "response.content_part.done",
+                json!({
+                    "type": "response.content_part.done",
+                    "item_id": track.id,
+                    "output_index": track.index,
+                    "content_index": 0,
+                    "part": {
+                        "type": "refusal",
+                        "refusal": track.text
+                    }
+                }),
+            ),
+            terminal,
+        ]
     }
 
     fn resolve_tool_key(&self, call: &Value) -> usize {
@@ -678,11 +867,7 @@ impl ResponsesStream {
     // Each branch closes one tool-call kind and shares the completion bookkeeping,
     // so the branches stay side by side for parity.
     #[allow(clippy::too_many_lines)]
-    fn finish_calls(
-        &mut self,
-        calls: impl IntoIterator<Item = CallTrack>,
-        incomplete_reason: Option<&str>,
-    ) -> Vec<Bytes> {
+    fn finish_calls(&mut self, calls: impl IntoIterator<Item = CallTrack>) -> Vec<Bytes> {
         let mut events = Vec::new();
         for call in calls {
             if !call.call_id.is_empty() && !self.completed_call_ids.insert(call.call_id.clone()) {
@@ -710,33 +895,19 @@ impl ResponsesStream {
                         "input": input
                     }),
                 ));
-                events.push(sse_event("response.output_item.done", {
-                    let item = json!({
-                        "id": call.item_id,
-                        "type": "custom_tool_call",
-                        "status": "completed",
-                        "call_id": call.call_id,
-                        "name": call.display_name,
-                        "input": input
-                    });
-                    self.output.push(item.clone());
-                    json!({
-                        "type": "response.output_item.done",
-                        "output_index": call.output_index,
-                        "item": item
-                    })
-                }));
+                let item = json!({
+                    "id": call.item_id,
+                    "type": "custom_tool_call",
+                    "status": "completed",
+                    "call_id": call.call_id,
+                    "name": call.display_name,
+                    "input": input
+                });
+                let terminal = sse_output_item_done(call.output_index, &item);
+                self.output.push(item);
+                events.push(terminal);
             } else if call.tool_search {
-                let (arguments, repaired) = normalize_arguments(&call.arguments);
-                let arguments = if incomplete_reason.is_some() && repaired {
-                    call.arguments.clone()
-                } else {
-                    arguments
-                };
-                let arguments = serde_json::from_str::<Value>(&arguments)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({ "query": arguments }));
+                let arguments = normalize_tool_search_arguments(&call.arguments);
                 let item = json!({
                     "id": call.item_id,
                     "type": "tool_search_call",
@@ -745,14 +916,9 @@ impl ResponsesStream {
                     "execution": "client",
                     "arguments": arguments
                 });
-                events.push(sse_event("response.output_item.done", {
-                    self.output.push(item.clone());
-                    json!({
-                        "type": "response.output_item.done",
-                        "output_index": call.output_index,
-                        "item": item
-                    })
-                }));
+                let terminal = sse_output_item_done(call.output_index, &item);
+                self.output.push(item);
+                events.push(terminal);
             } else {
                 let arguments = if call.arguments.trim().is_empty() {
                     "{}".to_string()
@@ -803,13 +969,9 @@ impl ResponsesStream {
                 if let Some(extra_content) = call.extra_content {
                     item["extra_content"] = extra_content;
                 }
-                events.push(sse_event(
-                    "response.output_item.done",
-                    {
-                        self.output.push(item.clone());
-                        json!({ "type": "response.output_item.done", "output_index": call.output_index, "item": item })
-                    },
-                ));
+                let terminal = sse_output_item_done(call.output_index, &item);
+                self.output.push(item);
+                events.push(terminal);
             }
         }
         events
@@ -819,6 +981,19 @@ impl ResponsesStream {
         let Some(track) = self.text.take() else {
             return Vec::new();
         };
+        let item = json!({
+            "id": track.id,
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{
+                "type": "output_text",
+                "text": track.text,
+                "annotations": []
+            }]
+        });
+        let terminal = sse_output_item_done(track.index, &item);
+        self.output.push(item);
         vec![
             sse_event(
                 "response.output_text.done",
@@ -845,25 +1020,7 @@ impl ResponsesStream {
                     }
                 }),
             ),
-            sse_event("response.output_item.done", {
-                let item = json!({
-                    "id": track.id,
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{
-                        "type": "output_text",
-                        "text": track.text,
-                        "annotations": []
-                    }]
-                });
-                self.output.push(item.clone());
-                json!({
-                    "type": "response.output_item.done",
-                    "output_index": track.index,
-                    "item": item
-                })
-            }),
+            terminal,
         ]
     }
 
@@ -874,7 +1031,7 @@ impl ResponsesStream {
             .filter_map(|(key, call)| {
                 (call.added
                     && !call.display_name.is_empty()
-                    && (call.custom || !normalize_arguments(&call.arguments).1))
+                    && (call.custom || call.tool_search || !normalize_arguments(&call.arguments).1))
                     .then_some(*key)
             })
             .collect::<Vec<_>>();
@@ -883,7 +1040,7 @@ impl ResponsesStream {
             let Some(call) = self.calls.remove(&key) else {
                 continue;
             };
-            events.extend(self.finish_calls(std::iter::once(call), None));
+            events.extend(self.finish_calls(std::iter::once(call)));
         }
         events
     }
@@ -1011,7 +1168,24 @@ impl ResponsesStream {
             .pointer("/function/arguments")
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.account(arguments.len());
+        let metadata_bytes = call
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or(0, str::len)
+            .saturating_add(
+                call.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len),
+            )
+            .saturating_add(
+                call.get("extra_content")
+                    .and_then(|value| serde_json::to_vec(value).ok())
+                    .map_or(0, |value| value.len()),
+            );
+        self.account(arguments.len().saturating_add(metadata_bytes));
+        if self.exceeded_limit() {
+            return events;
+        }
         let state = self.calls.entry(tool_index).or_insert_with(|| CallTrack {
             item_id: String::new(),
             call_id: String::new(),
@@ -1166,11 +1340,42 @@ fn reasoning_detail_text(detail: &Value) -> Option<String> {
 // free of `&`, and the value is serialized immediately afterwards.
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn sse_event(name: &str, data: Value) -> Bytes {
+    sse_event_serialize(name, &data)
+}
+
+fn sse_event_serialize<T: serde::Serialize>(name: &str, data: &T) -> Bytes {
     let mut event = Vec::with_capacity(96);
     write!(event, "event: {name}\ndata: ").expect("writing to Vec cannot fail");
-    serde_json::to_writer(&mut event, &data).expect("SSE event data is serializable");
+    serde_json::to_writer(&mut event, data).expect("SSE event data is serializable");
     event.extend_from_slice(b"\n\n");
     Bytes::from(event)
+}
+
+struct OutputItemDone<'a> {
+    output_index: usize,
+    item: &'a Value,
+}
+
+impl serde::Serialize for OutputItemDone<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("item", self.item)?;
+        map.serialize_entry("output_index", &self.output_index)?;
+        map.serialize_entry("type", "response.output_item.done")?;
+        map.end()
+    }
+}
+
+pub(super) fn sse_output_item_done(output_index: usize, item: &Value) -> Bytes {
+    sse_event_serialize(
+        "response.output_item.done",
+        &OutputItemDone { output_index, item },
+    )
 }
 
 pub(super) fn unix_now() -> u64 {

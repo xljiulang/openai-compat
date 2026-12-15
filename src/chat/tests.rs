@@ -213,3 +213,60 @@ fn incomplete_stream_messages_are_english() {
         error.message()
     );
 }
+
+#[test]
+fn force_stream_ignores_string_values_and_recognizes_escaped_keys() {
+    let body = force_top_level_stream_true(br#"{"model":"stream"}"#);
+    assert_eq!(&body[..], br#"{"model":"stream","stream":true}"#);
+
+    let body = force_top_level_stream_true(br#"{"str\u0065am":false,"model":"m"}"#);
+    assert_eq!(&body[..], br#"{"str\u0065am":true,"model":"m"}"#);
+
+    let body = force_top_level_stream_true(br#"{"stream":"not-a-bool"}"#);
+    assert_eq!(&body[..], br#"{"stream":true}"#);
+
+    let body = force_top_level_stream_true(br#"{"stream":false,"model":"m","stream":true}"#);
+    assert_eq!(&body[..], br#"{"stream":true,"model":"m","stream":true}"#);
+}
+
+#[test]
+fn aggregation_completes_legacy_function_calls() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"function_call":{"name":"read_file","arguments":"{}"}},"finish_reason":"function_call"}]}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["finish_reason"], "function_call");
+    assert_eq!(
+        result["choices"][0]["message"]["function_call"]["name"],
+        "read_file"
+    );
+    assert_eq!(
+        result["choices"][0]["message"]["function_call"]["arguments"],
+        "{}"
+    );
+}
+
+#[test]
+fn aggregation_stores_refusal_on_the_message_field() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"refusal":"not "},"finish_reason":null}]}"#,
+    )
+    .unwrap();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"refusal":"allowed"},"finish_reason":"stop"}]}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["message"]["refusal"], "not allowed");
+    assert!(result["choices"][0]["message"].get("content").is_some());
+}

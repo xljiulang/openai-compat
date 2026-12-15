@@ -555,3 +555,11 @@ pub(super) fn normalize_arguments(raw: &str) -> (String, bool) {
     super::canonical::canonicalize_object_arguments(raw)
         .map_or_else(|| ("{}".to_string(), true), |arguments| (arguments, false))
 }
+
+pub(super) fn normalize_tool_search_arguments(raw: &str) -> Value {
+    let raw = raw.trim();
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "query": raw }))
+}

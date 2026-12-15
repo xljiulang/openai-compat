@@ -1,7 +1,7 @@
 use super::{
     collect_declared_tools, declared_tool_names, extract_tool_output_media, flat_namespace_name,
-    flush_tool_media, json, translate_tool_choice, translate_tools, DeclaredTools, HashSet,
-    ToolShape, Value, MISSING_TOOL_OUTPUT,
+    flush_tool_media, image_url_part, json, translate_tool_choice, translate_tools, DeclaredTools,
+    HashSet, ToolShape, Value, MISSING_TOOL_OUTPUT,
 };
 use crate::CompatError;
 use std::collections::HashMap;
@@ -149,12 +149,16 @@ pub fn responses_to_chat_with_options(
     want_stream: bool,
     options: TranslationOptions,
 ) -> Result<Value, CompatError> {
+    validate_single_choice(request)?;
     let declared = collect_declared_tools(request);
     validate_declared_tools(&declared)?;
     let shape = ToolShape::from_declared(&declared.tools);
     responses_to_chat_with_parts(request, want_stream, options, &declared, &shape)
 }
 
+// The translation is a linear protocol pipeline; keeping its ordering visible
+// avoids subtly reordering request preparation steps.
+#[allow(clippy::too_many_lines)]
 fn responses_to_chat_with_parts(
     request: &Value,
     want_stream: bool,
@@ -284,6 +288,7 @@ pub fn prepare_responses(
     want_stream: bool,
     options: TranslationOptions,
 ) -> Result<PreparedResponses, CompatError> {
+    validate_single_choice(request)?;
     let declared = collect_declared_tools(request);
     validate_declared_tools(&declared)?;
     let shape = ToolShape::from_declared(&declared.tools);
@@ -308,6 +313,18 @@ fn validate_declared_tools(declared: &DeclaredTools) -> Result<(), CompatError> 
             "invalid_request_error",
             format!("tool name conflicts with a name reserved by openai-compat: {conflict}"),
         ));
+    }
+    Ok(())
+}
+
+fn validate_single_choice(request: &Value) -> Result<(), CompatError> {
+    if let Some(n) = request.get("n").filter(|value| !value.is_null()) {
+        if n.as_u64() != Some(1) {
+            return Err(
+                invalid_input("Responses compatibility translation supports only n = 1")
+                    .with_param("n"),
+            );
+        }
     }
     Ok(())
 }
@@ -1083,6 +1100,11 @@ fn append_message_text(message: &mut Value, text: &str) {
 }
 
 fn collapse_system_messages_to_head(messages: &[Value]) -> Vec<Value> {
+    enum HeadItem {
+        Text(String),
+        Message(Value),
+    }
+
     let mut head = Vec::new();
     let mut rest = Vec::with_capacity(messages.len());
     let mut seen_non_system = false;
@@ -1090,24 +1112,32 @@ fn collapse_system_messages_to_head(messages: &[Value]) -> Vec<Value> {
     for (index, message) in messages.iter().enumerate() {
         let is_system = message.get("role").and_then(Value::as_str) == Some("system");
         if is_system {
-            let text = message
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            if text.is_empty() {
-                continue;
-            }
             let followed_by_user = messages[index + 1..]
                 .iter()
                 .find(|next| next.get("role").and_then(Value::as_str) != Some("system"))
                 .and_then(|next| next.get("role"))
                 .and_then(Value::as_str)
                 == Some("user");
-            if seen_non_system && followed_by_user {
-                rest.push(json!({ "role": "user", "content": text }));
-            } else {
-                head.push(text.to_string());
+            match message.get("content") {
+                Some(Value::String(content)) => {
+                    let text = content.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if seen_non_system && followed_by_user {
+                        rest.push(json!({ "role": "user", "content": text }));
+                    } else {
+                        head.push(HeadItem::Text(text.to_string()));
+                    }
+                }
+                Some(content) if !content.is_null() => {
+                    if seen_non_system && followed_by_user {
+                        rest.push(json!({ "role": "user", "content": content.clone() }));
+                    } else {
+                        head.push(HeadItem::Message(message.clone()));
+                    }
+                }
+                _ => {}
             }
         } else {
             seen_non_system = true;
@@ -1115,12 +1145,27 @@ fn collapse_system_messages_to_head(messages: &[Value]) -> Vec<Value> {
         }
     }
 
-    let mut output = Vec::with_capacity(rest.len() + usize::from(!head.is_empty()));
-    if !head.is_empty() {
-        output.push(json!({
-            "role": "system",
-            "content": head.join("\n\n")
-        }));
+    let mut output = Vec::with_capacity(rest.len() + head.len());
+    let mut pending_text = String::new();
+    for item in head {
+        match item {
+            HeadItem::Text(text) => {
+                if !pending_text.is_empty() {
+                    pending_text.push_str("\n\n");
+                }
+                pending_text.push_str(&text);
+            }
+            HeadItem::Message(message) => {
+                if !pending_text.is_empty() {
+                    output.push(json!({ "role": "system", "content": pending_text }));
+                    pending_text = String::new();
+                }
+                output.push(message);
+            }
+        }
+    }
+    if !pending_text.is_empty() {
+        output.push(json!({ "role": "system", "content": pending_text }));
     }
     output.extend(rest);
     output
@@ -1297,16 +1342,21 @@ pub(super) fn message_content(item: &Value, options: TranslationOptions) -> Valu
         item.get("type").and_then(Value::as_str),
         Some("input_text" | "input_image" | "input_file" | "input_audio")
     );
-    let parts = if direct_part {
-        vec![item.clone()]
+    let direct = direct_part.then(|| vec![item.clone()]);
+    let parts = if let Some(parts) = direct.as_deref() {
+        parts
     } else {
-        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+        let Some(parts) = item
+            .get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        else {
             return item
                 .get("content")
                 .cloned()
                 .unwrap_or_else(|| Value::String(String::new()));
         };
-        parts.clone()
+        parts
     };
     let has_non_text = parts.iter().any(|part| {
         matches!(
@@ -1353,17 +1403,34 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
             .get("refusal")
             .and_then(Value::as_str)
             .map(|text| json!({ "type": "text", "text": text })),
-        Some("input_image") => part.get("image_url").and_then(Value::as_str).map(|url| {
-            let mut image = json!({ "url": url });
-            if let Some(detail) = part
-                .get("detail")
+        Some("input_image") => {
+            if let Some(mut image) = part.get("image_url").and_then(image_url_part) {
+                if image.pointer("/image_url/detail").is_none() {
+                    if let Some(detail) = part
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .filter(|detail| matches!(*detail, "auto" | "low" | "high"))
+                    {
+                        image["image_url"]["detail"] = json!(detail);
+                    }
+                }
+                Some(image)
+            } else if let Some(file_id) = part
+                .get("file_id")
                 .and_then(Value::as_str)
-                .filter(|detail| matches!(*detail, "auto" | "low" | "high"))
+                .filter(|file_id| !file_id.is_empty())
             {
-                image["detail"] = json!(detail);
+                Some(json!({
+                    "type": "text",
+                    "text": format!("[image attachment via file_id is not representable: {file_id}]")
+                }))
+            } else {
+                Some(json!({
+                    "type": "text",
+                    "text": "[image attachment unavailable]"
+                }))
             }
-            json!({ "type": "image_url", "image_url": image })
-        }),
+        }
         Some("input_file") => {
             let filename = part
                 .get("filename")

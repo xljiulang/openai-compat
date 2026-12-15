@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+### Fixed
+
+- Streaming Responses text now preserves non-empty whitespace-only chunks, and
+  `ResponseCleaner` runs after inline reasoning extraction consistently with
+  non-streaming translation.
+- Chat request preparation now distinguishes JSON values from keys when forcing
+  `stream:true`, including string values equal to `stream`, escaped keys and
+  existing non-boolean values.
+- Chat refusal aggregation writes `message.refusal`; Responses streaming now
+  forwards `response.refusal.delta` / `response.refusal.done` events.
+- Legacy `function_call` streaming now completes with `finish_reason =
+  function_call` instead of reporting an incomplete stream; missing names and
+  invalid arguments are validated consistently.
+- Upstream error chunks terminate the Responses stream immediately and block
+  later chunks.
+- `n > 1` is rejected with `InvalidInput` (`param = "n"`), and upstream
+  multi-choice responses fail with `multiple_choices_unsupported` instead of
+  silently dropping or merging choices.
+- `ResponsesStream::with_max_bytes` now accounts for pending reasoning, call
+  metadata, `extra_content` and refusal text in addition to text and arguments.
+- Multimodal system/developer messages are preserved during system-message
+  consolidation. `input_image` accepts string and object `image_url` forms;
+  `file_id` image inputs use a text placeholder and are reported in diagnostics.
+- Non-streaming tool calls validate missing function names and synthesize missing
+  `call_id` values; streaming and non-streaming `tool_search` bare-string
+  arguments now produce the same query object.
+- `normalize_chat_error` skips `null` message fields and falls back to later
+  string fields before serializing the whole error object.
+
+### Performance
+
+- Tool-output media detection avoids cloning outputs that contain no media, and
+  Responses streaming avoids cloning completed output items before storing them.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added
@@ -62,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools, media relocation, reasoning extraction, compaction handling and usage
   mapping.
 
-[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.1
 [0.2.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.0
 [0.1.0]: https://github.com/xljiulang/openai-compat/commits/main

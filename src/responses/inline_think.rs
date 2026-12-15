@@ -116,7 +116,7 @@ impl InlineThinkSplitter {
 
     fn push_text(&mut self, delta: &str) -> Option<String> {
         if !self.strip_separator {
-            return non_empty(delta);
+            return (!delta.is_empty()).then(|| delta.to_string());
         }
         let rest = delta.trim_start_matches(THINK_SEPARATORS);
         if rest.is_empty() {
@@ -159,7 +159,7 @@ impl InlineThinkSplitter {
         if was_reasoning {
             (non_empty(&buffered), None)
         } else {
-            (None, non_empty(&buffered))
+            (None, (!buffered.is_empty()).then_some(buffered))
         }
     }
 }
