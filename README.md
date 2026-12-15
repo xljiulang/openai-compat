@@ -38,7 +38,7 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.2.2" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.2.3" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。

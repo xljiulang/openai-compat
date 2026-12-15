@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-15
+
+### Fixed
+
+- Responses streaming now keeps a tool call in the existing track when its
+  function name arrives before a later non-empty call id without an index.
+  Different named calls without an index still remain separate.
+
 ## [0.2.2] - 2026-12-15
 
 ### Fixed

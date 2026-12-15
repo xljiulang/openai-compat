@@ -3296,6 +3296,94 @@ fn stream_reuses_call_identity_when_a_late_index_changes() {
 }
 
 #[test]
+fn stream_reuses_named_call_when_id_arrives_without_index() {
+    let mut stream = ResponsesStream::new("resp_late_id".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{}"
+                    }
+                }]
+            },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "id": "call_late",
+                    "function": { "arguments": "" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    let calls = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], "call_late");
+    assert_eq!(calls[0]["name"], "read_file");
+    assert_eq!(calls[0]["arguments"], "{}");
+}
+
+#[test]
+fn stream_keeps_different_named_calls_without_index_separate() {
+    let mut stream = ResponsesStream::new("resp_parallel_names".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{}"
+                    }
+                }]
+            },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "id": "call_b",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": "{}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    let calls = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["call_id"], "call_0");
+    assert_eq!(calls[0]["name"], "read_file");
+    assert_eq!(calls[1]["call_id"], "call_b");
+    assert_eq!(calls[1]["name"], "write_file");
+}
+
+#[test]
 fn stream_does_not_publish_empty_shell_tool_calls() {
     let mut stream = ResponsesStream::new("resp_empty_shell".to_string(), "model".to_string());
     let mut events = stream.push(&json!({

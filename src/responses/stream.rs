@@ -856,6 +856,10 @@ impl ResponsesStream {
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty());
+        let call_name = call
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
         if let Some(call_id) = call_id {
             if let Some((key, _)) = self
                 .calls
@@ -872,6 +876,17 @@ impl ResponsesStream {
         let last_key = self.calls.keys().next_back().copied();
         if call_id.is_none() {
             return last_key.unwrap_or(0);
+        }
+        if let Some(last_key) = last_key {
+            if let Some(last) = self.calls.get(&last_key) {
+                if last.call_id.is_empty()
+                    && call_name.is_none_or(|name| {
+                        last.display_name.is_empty() || last.display_name == name
+                    })
+                {
+                    return last_key;
+                }
+            }
         }
         match last_key {
             Some(key) => key.checked_add(1).unwrap_or(key),
