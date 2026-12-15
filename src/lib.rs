@@ -93,6 +93,16 @@
 pub mod chat;
 pub mod responses;
 
+pub(crate) fn has_legacy_function_call(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && ["name", "arguments", "id"].iter().any(|key| {
+            value
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|field| !field.is_empty())
+        })
+}
+
 /// Default limit for a complete non-streaming response body.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 

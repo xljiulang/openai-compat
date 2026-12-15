@@ -629,8 +629,9 @@ impl ChatCompletionAccumulator {
             if let Some(reasoning) = crate::responses::reasoning_text(delta) {
                 state.reasoning_content.push_str(&reasoning);
             }
-            if let Some(function_call) =
-                delta.get("function_call").filter(|value| value.is_object())
+            if let Some(function_call) = delta
+                .get("function_call")
+                .filter(|value| crate::has_legacy_function_call(value))
             {
                 let legacy = state
                     .legacy_function_call

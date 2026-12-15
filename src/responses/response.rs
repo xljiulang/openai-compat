@@ -144,7 +144,7 @@ pub fn chat_to_responses_with_cleaner(
             }
         } else if let Some(function_call) = message
             .get("function_call")
-            .filter(|value| !value.is_null())
+            .filter(|value| crate::has_legacy_function_call(value))
         {
             if let Some(item) = translate_legacy_function_call(function_call)? {
                 output.push(item);

@@ -661,6 +661,33 @@ fn non_stream_maps_legacy_function_call() {
 }
 
 #[test]
+fn non_stream_ignores_empty_legacy_function_call_placeholder() {
+    let chat = json!({
+        "id": "chatcmpl-empty-legacy",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "planned",
+                "function_call": {
+                    "name": "",
+                    "arguments": ""
+                }
+            },
+            "finish_reason": "stop"
+        }]
+    });
+
+    let response = chat_to_responses(&chat, "model", &ToolShape::default()).unwrap();
+
+    assert_eq!(response["output"][0]["content"][0]["text"], "planned");
+    assert!(response["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "function_call"));
+}
+
+#[test]
 fn non_stream_legacy_function_call_preserves_raw_arguments() {
     let raw_arguments = "{ \"path\": \"README.md\" }";
     let chat = json!({
@@ -4726,6 +4753,41 @@ fn streaming_legacy_function_call_completes() {
     let completed = terminal_response(&events, "response.completed");
     assert_eq!(completed["response"]["output"][0]["type"], "function_call");
     assert_eq!(completed["response"]["output"][0]["name"], "read_file");
+}
+
+#[test]
+fn empty_legacy_function_call_placeholder_does_not_fail_completed_stream() {
+    let mut stream = ResponsesStream::new("resp_empty_legacy".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "content": "planned",
+                "reasoning_content": "",
+                "function_call": {
+                    "name": "",
+                    "arguments": ""
+                },
+                "tool_calls": []
+            },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "planned"
+    );
+    assert!(completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "function_call"));
+    assert_eq!(
+        named_events(&events, "response.failed"),
+        Vec::<serde_json::Value>::new()
+    );
 }
 
 #[test]

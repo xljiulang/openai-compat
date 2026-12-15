@@ -264,8 +264,9 @@ impl ResponsesStream {
                     }
                 }
             }
-            if let Some(function_call) =
-                delta.get("function_call").filter(|value| value.is_object())
+            if let Some(function_call) = delta
+                .get("function_call")
+                .filter(|value| crate::has_legacy_function_call(value))
             {
                 events.extend(self.flush_inline_think());
                 self.text_pending.clear();

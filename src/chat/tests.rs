@@ -252,6 +252,24 @@ fn aggregation_completes_legacy_function_calls() {
 }
 
 #[test]
+fn aggregation_ignores_empty_legacy_function_call_placeholder() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"content":"planned","function_call":{"name":"","arguments":""}},"finish_reason":"stop"}]}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "planned");
+    assert_eq!(result["choices"][0]["finish_reason"], "stop");
+    assert!(result["choices"][0]["message"]
+        .get("function_call")
+        .is_none());
+}
+
+#[test]
 fn aggregation_stores_refusal_on_the_message_field() {
     let mut accumulator = ChatCompletionAccumulator::default();
     process_sse_line(

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-15
+
+### Fixed
+
+- Empty legacy `function_call` placeholders are ignored by streaming and
+  non-streaming Responses translation and Chat SSE aggregation. Placeholders
+  containing a call name, arguments or id remain validated normally.
+
 ## [0.2.3] - 2026-12-15
 
 ### Fixed
