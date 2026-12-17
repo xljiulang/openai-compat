@@ -5176,3 +5176,109 @@ fn cleaner_closure_captures_per_request_state() {
     assert!(joined.contains("redacted stream"));
     assert!(!joined.contains("secret stream"));
 }
+
+#[test]
+fn reports_known_unhandled_request_fields_without_duplicate_previous_response_id() {
+    let request = json!({
+        "input": "hello",
+        "include": ["file_search_call.results"],
+        "store": false,
+        "truncation": "auto",
+        "background": null,
+        "conversation": "conv_1",
+        "safety_identifier": "safe_1",
+        "max_tool_calls": 2,
+        "prompt": { "id": "prompt_1" },
+        "previous_response_id": "resp_old"
+    });
+
+    let details = ignored_feature_details(&request);
+    for field in [
+        "include",
+        "store",
+        "truncation",
+        "conversation",
+        "safety_identifier",
+        "max_tool_calls",
+        "prompt",
+    ] {
+        assert!(
+            details.contains(&format!("request.field:{field}")),
+            "missing diagnostic for {field}: {details:?}"
+        );
+    }
+    assert!(!details.contains(&"request.field:background".to_string()));
+    assert!(!details.contains(&"request.field:previous_response_id".to_string()));
+}
+
+#[test]
+fn translation_options_gate_stream_usage_and_system_normalization() {
+    let request = json!({
+        "model": "model",
+        "input": [
+            { "type": "message", "role": "developer", "content": "setup" },
+            { "type": "message", "role": "user", "content": "one" },
+            { "type": "message", "role": "developer", "content": "late" },
+            { "type": "message", "role": "user", "content": "two" }
+        ]
+    });
+
+    let default = prepare_responses(&request, true, TranslationOptions::default()).unwrap();
+    assert_eq!(
+        default.chat()["stream_options"],
+        json!({"include_usage": true})
+    );
+    assert_eq!(
+        roles(default.chat()["messages"].as_array().unwrap()),
+        ["system", "user", "user", "user"]
+    );
+
+    let options = TranslationOptions::default()
+        .with_inject_stream_options(false)
+        .with_normalize_system_messages(false);
+    let prepared = prepare_responses(&request, true, options).unwrap();
+    assert!(prepared.chat().get("stream_options").is_none());
+    assert_eq!(
+        roles(prepared.chat()["messages"].as_array().unwrap()),
+        ["system", "user", "system", "user"]
+    );
+
+    let explicit = json!({
+        "model": "model",
+        "input": "hello",
+        "stream_options": { "include_usage": false, "foo": 1 }
+    });
+    let prepared = prepare_responses(
+        &explicit,
+        true,
+        TranslationOptions::default().with_inject_stream_options(false),
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.chat()["stream_options"],
+        json!({ "include_usage": false, "foo": 1 })
+    );
+}
+
+#[test]
+fn streaming_without_cleaner_preserves_text_output() {
+    let mut stream = ResponsesStream::new("resp_no_cleaner".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "ordinary" },
+            "finish_reason": null
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": { "content": " text" },
+            "finish_reason": "stop"
+        }]
+    })));
+    events.extend(stream.finish());
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "ordinary text"
+    );
+}

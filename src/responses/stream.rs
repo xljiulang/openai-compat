@@ -4,13 +4,16 @@ use super::{
     ToolShape, Value,
 };
 use bytes::Bytes;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn clean_text(cleaner: Option<&ResponseCleaner>, text: &str) -> String {
-    cleaner.map_or_else(|| text.to_string(), |cleaner| cleaner.as_ref()(text))
+fn clean_text<'a>(cleaner: Option<&ResponseCleaner>, text: &'a str) -> Cow<'a, str> {
+    cleaner.map_or(Cow::Borrowed(text), |cleaner| {
+        Cow::Owned(cleaner.as_ref()(text))
+    })
 }
 
 #[derive(Clone)]
@@ -674,23 +677,24 @@ impl ResponsesStream {
     }
 
     fn text_delta(&mut self, delta: &str) -> Vec<Bytes> {
-        let delta = clean_text(self.cleaner.as_ref(), delta);
-        if delta.is_empty() {
+        let cleaned = clean_text(self.cleaner.as_ref(), delta);
+        if cleaned.is_empty() {
             return Vec::new();
         }
+        let delta = cleaned.as_ref();
         self.account(delta.len());
         if self.exceeded_limit() {
             return Vec::new();
         }
         if self.text.is_none() {
-            self.text_pending.push_str(&delta);
+            self.text_pending.push_str(delta);
             if self.text_pending.trim().is_empty() {
                 return Vec::new();
             }
             let pending = std::mem::take(&mut self.text_pending);
             return self.text_delta_unaccounted(&pending);
         }
-        self.text_delta_unaccounted(&delta)
+        self.text_delta_unaccounted(delta)
     }
 
     fn text_delta_unaccounted(&mut self, delta: &str) -> Vec<Bytes> {

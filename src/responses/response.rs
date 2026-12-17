@@ -2,6 +2,7 @@ use super::{
     gen_id, json, normalize_tool_search_arguments, reasoning_text, unix_now, ToolShape, Value,
 };
 use crate::CompatError;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Cleanup applied to assistant text before it reaches the client.
@@ -75,7 +76,8 @@ pub fn chat_to_responses_with_cleaner(
             Some(Value::String(content)) => {
                 let (reasoning, answer) = split_leading_think_block(content);
                 inline_reasoning = reasoning;
-                push_output_text(&mut content_parts, &clean_text(cleaner.as_ref(), &answer));
+                let text = clean_text(cleaner.as_ref(), &answer);
+                push_output_text(&mut content_parts, text.as_ref());
             }
             Some(Value::Array(parts)) => {
                 for part in parts {
@@ -86,10 +88,8 @@ pub fn chat_to_responses_with_cleaner(
                                 if inline_reasoning.is_none() {
                                     inline_reasoning = reasoning;
                                 }
-                                push_output_text(
-                                    &mut content_parts,
-                                    &clean_text(cleaner.as_ref(), &answer),
-                                );
+                                let text = clean_text(cleaner.as_ref(), &answer);
+                                push_output_text(&mut content_parts, text.as_ref());
                             }
                         }
                         Some("refusal") => {
@@ -192,8 +192,10 @@ pub fn chat_to_responses_with_cleaner(
     Ok(response)
 }
 
-fn clean_text(cleaner: Option<&ResponseCleaner>, text: &str) -> String {
-    cleaner.map_or_else(|| text.to_string(), |cleaner| cleaner.as_ref()(text))
+fn clean_text<'a>(cleaner: Option<&ResponseCleaner>, text: &'a str) -> Cow<'a, str> {
+    cleaner.map_or(Cow::Borrowed(text), |cleaner| {
+        Cow::Owned(cleaner.as_ref()(text))
+    })
 }
 
 fn push_output_text(parts: &mut Vec<Value>, text: &str) {

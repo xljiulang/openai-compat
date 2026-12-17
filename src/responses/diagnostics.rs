@@ -18,6 +18,17 @@ const HANDLED_CONTENT_PARTS: [&str; 6] = [
     "refusal",
 ];
 
+const UNHANDLED_REQUEST_FIELDS: [&str; 8] = [
+    "include",
+    "store",
+    "truncation",
+    "background",
+    "conversation",
+    "safety_identifier",
+    "max_tool_calls",
+    "prompt",
+];
+
 /// Lists, in a stable order, everything the translation layer accepted but
 /// could not carry into the Chat request.
 #[must_use]
@@ -43,6 +54,7 @@ pub(super) fn ignored_feature_details_from_declared(
     let mut details = Vec::new();
     collect_input_items(request, &mut details, options);
     collect_content_parts(request, &mut details, options);
+    collect_request_fields(request, &mut details);
     details.extend(declared.notes.iter().cloned());
     details.extend(text_format_kind(request).details());
     if is_compaction_turn(request) && request.get("tools").is_some() {
@@ -51,6 +63,14 @@ pub(super) fn ignored_feature_details_from_declared(
     details.sort();
     details.dedup();
     details
+}
+
+fn collect_request_fields(request: &Value, details: &mut Vec<String>) {
+    for field in UNHANDLED_REQUEST_FIELDS {
+        if request.get(field).is_some_and(|value| !value.is_null()) {
+            details.push(format!("request.field:{field}"));
+        }
+    }
 }
 
 fn collect_input_items(request: &Value, details: &mut Vec<String>, options: TranslationOptions) {

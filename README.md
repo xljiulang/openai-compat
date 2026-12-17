@@ -38,7 +38,7 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.2.4" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.3.0" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。
@@ -125,9 +125,16 @@ let tail = stream.finish();
 `shape` 需要贯穿同一次请求的请求翻译与响应翻译，否则命名空间工具和自由格式
 工具的回调名无法还原。
 
-`want_stream` 为 `true` 时，上游 body 一定带 `stream_options`，默认
+`want_stream` 为 `true` 时，默认上游 body 带 `stream_options`，初始值为
 `{"include_usage": true}`。下游自己传了 `stream_options` 就原样保留，只有
 `include_usage` 缺失或为 `null` 时才补上 `true`；非流式请求不写这个字段。
+
+可以通过 `TranslationOptions` 调整两项兼容策略，默认值均保持上述行为：
+
+- `with_inject_stream_options(false)`：不再自动生成或补全 `stream_options`；
+  下游显式传入对象时仍原样透传。
+- `with_normalize_system_messages(false)`：跳过 system 消息的合并与重定位，
+  保留翻译后的消息顺序；`developer -> system` 的角色归一化仍会执行。
 
 ## 关键契约
 
@@ -155,6 +162,10 @@ let tail = stream.finish();
 - 工具调用缺函数名会返回 `Upstream`；缺 `call_id` 时按顺序合成
   `call_<index>`。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
   `{"query": ...}`。
+- 已知但尚未翻译的顶层 Responses 字段会以 `request.field:<name>` 记入
+  ignored：`include`、`store`、`truncation`、`background`、`conversation`、
+  `safety_identifier`、`max_tool_calls`、`prompt`；字段值为 `null` 时不报告。
+  `previous_response_id` 继续只出现在 `unsupported` 中。
 
 ## 不做什么
 

@@ -53,11 +53,25 @@ pub(super) const DEGRADED_INPUT_TYPES: [&str; 7] = [
 ///
 /// Translations still work when everything is unsupported; the only difference
 /// is that file and audio parts are reported as degraded instead of forwarded.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 pub struct TranslationOptions {
     supports_file_input: bool,
     supports_audio_input: bool,
+    inject_stream_options: bool,
+    normalize_system_messages: bool,
+}
+
+impl Default for TranslationOptions {
+    fn default() -> Self {
+        Self {
+            supports_file_input: false,
+            supports_audio_input: false,
+            inject_stream_options: true,
+            normalize_system_messages: true,
+        }
+    }
 }
 
 impl TranslationOptions {
@@ -67,6 +81,8 @@ impl TranslationOptions {
         Self {
             supports_file_input,
             supports_audio_input,
+            inject_stream_options: true,
+            normalize_system_messages: true,
         }
     }
 
@@ -80,6 +96,32 @@ impl TranslationOptions {
     #[must_use]
     pub fn supports_audio_input(self) -> bool {
         self.supports_audio_input
+    }
+
+    /// Controls whether streaming requests synthesize `stream_options.include_usage`.
+    #[must_use]
+    pub fn with_inject_stream_options(mut self, enabled: bool) -> Self {
+        self.inject_stream_options = enabled;
+        self
+    }
+
+    /// Returns whether streaming requests synthesize `stream_options.include_usage`.
+    #[must_use]
+    pub fn inject_stream_options(self) -> bool {
+        self.inject_stream_options
+    }
+
+    /// Controls whether system messages are consolidated and relocated.
+    #[must_use]
+    pub fn with_normalize_system_messages(mut self, enabled: bool) -> Self {
+        self.normalize_system_messages = enabled;
+        self
+    }
+
+    /// Returns whether system messages are consolidated and relocated.
+    #[must_use]
+    pub fn normalize_system_messages(self) -> bool {
+        self.normalize_system_messages
     }
 }
 
@@ -199,7 +241,9 @@ fn responses_to_chat_with_parts(
     }
     preserve_invalid_tool_calls_as_text(&mut messages);
     dedupe_function_call_arguments(&mut messages);
-    messages = collapse_system_messages_to_head(&messages);
+    if options.normalize_system_messages() {
+        messages = collapse_system_messages_to_head(&messages);
+    }
     drop_empty_user_messages(&mut messages);
     repair_tool_pairing(&mut messages);
 
@@ -209,7 +253,11 @@ fn responses_to_chat_with_parts(
         "stream": want_stream
     });
     if want_stream {
-        chat["stream_options"] = stream_options(request);
+        if options.inject_stream_options() {
+            chat["stream_options"] = stream_options(request);
+        } else if let Some(Value::Object(object)) = request.get("stream_options") {
+            chat["stream_options"] = Value::Object(object.clone());
+        }
     }
     if !declared.tools.is_empty() {
         let translated = translate_tools(&declared.tools);

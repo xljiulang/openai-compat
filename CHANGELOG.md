@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- `TranslationOptions::with_inject_stream_options` / `inject_stream_options`
+  controls whether streaming requests synthesize `stream_options.include_usage`.
+  The default keeps the existing behavior; disabling it preserves an explicit
+  downstream `stream_options` object unchanged.
+- `TranslationOptions::with_normalize_system_messages` /
+  `normalize_system_messages` can disable system-message consolidation and
+  relocation while retaining the required `developer -> system` normalization.
+- Known untranslated top-level Responses fields are reported in ignored
+  diagnostics as `request.field:<name>`: `include`, `store`, `truncation`,
+  `background`, `conversation`, `safety_identifier`, `max_tool_calls` and
+  `prompt`. Null values are not reported, and `previous_response_id` remains
+  only in `unsupported`.
+
+### Performance
+
+- Cleaner handling borrows unchanged text when no `ResponseCleaner` is
+  configured, avoiding a temporary string allocation for every text chunk.
+
 ## [0.2.4] - 2026-12-15
 
 ### Fixed
@@ -122,7 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools, media relocation, reasoning extraction, compaction handling and usage
   mapping.
 
-[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.3.0
+[0.2.4]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.4
+[0.2.3]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.3
 [0.2.2]: https://github.com/xljiulang/openai-compat/compare/v0.2.0...v0.2.2
 [0.2.1]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.1
 [0.2.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.0
