@@ -79,6 +79,11 @@
 //! upstream response, otherwise namespaced and free-form tool calls cannot be
 //! restored.
 //!
+//! For one source of truth across streaming and non-streaming rendering, use
+//! [`responses::ChatEventNormalizer`] and [`responses::TranslationEvent`].
+//! Their event sequence preserves tool argument bytes, reasoning deltas and
+//! the single terminal response state.
+//!
 //! # Usage accounting
 //!
 //! A streaming Responses request always declares `stream_options.include_usage`

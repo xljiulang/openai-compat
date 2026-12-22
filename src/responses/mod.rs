@@ -9,20 +9,25 @@ const MISSING_TOOL_OUTPUT: &str =
 mod canonical;
 mod diagnostics;
 mod error;
+mod events;
 mod inline_think;
 mod media;
+mod normalize;
 mod request;
 mod response;
 mod stream;
 mod tools;
 
 pub use diagnostics::{ignored_feature_details, ignored_feature_details_with_options};
+pub use events::{ToolCallKind, TranslationEvent};
+pub use normalize::{chat_to_events, ChatEventNormalizer};
 pub use request::{
     prepare_responses, responses_to_chat, responses_to_chat_with_options,
     unsupported_feature_names, PreparedResponses, TranslationOptions,
 };
 pub use response::{
     chat_to_responses, chat_to_responses_with_cleaner, usage_to_responses, ResponseCleaner,
+    ResponsesResponseCollector,
 };
 pub use stream::ResponsesStream;
 pub use tools::ToolShape;

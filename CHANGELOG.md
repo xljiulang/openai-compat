@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- Added the public `TranslationEvent` API and `ChatEventNormalizer` for
+  fine-grained, protocol-neutral Chat-to-Responses translation events.
+- Added `ResponsesResponseCollector` and `chat_to_events` so callers can
+  collect the same event stream into a complete Responses object.
+
+### Changed
+
+- `chat_to_responses` now routes through the event normalization and collection
+  layer while preserving its existing output and error contract.
+- Streaming and non-streaming translation share the same semantic event
+  vocabulary for text, reasoning, refusal, tool calls, usage and terminal
+  states.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

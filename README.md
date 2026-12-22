@@ -38,7 +38,7 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.3.0" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.4.0" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。
@@ -125,6 +125,27 @@ let tail = stream.finish();
 `shape` 需要贯穿同一次请求的请求翻译与响应翻译，否则命名空间工具和自由格式
 工具的回调名无法还原。
 
+需要同时观察流式与非流式翻译时，可使用统一的细粒度事件 API：
+
+```rust
+use openai_compat::responses::{
+    ChatEventNormalizer, TranslationEvent, ToolShape,
+};
+
+let mut normalizer =
+    ChatEventNormalizer::new("resp_local".into(), "model".into(), ToolShape::default());
+for event in normalizer.push(&chat_chunk) {
+    if let TranslationEvent::TextDelta { delta, .. } = event {
+        println!("{delta}");
+    }
+}
+let terminal = normalizer.finish();
+```
+
+事件序列统一承载 response、reasoning、文本、refusal、工具调用、usage 和终端
+状态；工具参数按原始字节增量保留，终端事件最多出现一次。`chat_to_responses`
+与 `ResponsesStream` 仍然保留，作为 JSON/SSE 渲染的兼容入口。
+
 `want_stream` 为 `true` 时，默认上游 body 带 `stream_options`，初始值为
 `{"include_usage": true}`。下游自己传了 `stream_options` 就原样保留，只有
 `include_usage` 缺失或为 `null` 时才补上 `true`；非流式请求不写这个字段。
@@ -187,7 +208,7 @@ let tail = stream.finish();
 `Arc<dyn Fn(&str) -> String + Send + Sync>`，可以捕获请求级配置，会在非流式
 内容以及每个流式文本增量上被调用。
 
-当前版本为 pre-1.0。可能新增字段或变体的公共结构与枚举标记为
+当前版本为 `0.4.0`，仍处于 pre-1.0。可能新增字段或变体的公共结构与枚举标记为
 `#[non_exhaustive]`，请优先使用访问器而不是直接读写字段；破坏性变更会提升
 minor 版本。
 

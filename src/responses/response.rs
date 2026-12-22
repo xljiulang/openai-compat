@@ -1,5 +1,6 @@
 use super::{
-    gen_id, json, normalize_tool_search_arguments, reasoning_text, unix_now, ToolShape, Value,
+    gen_id, json, normalize_tool_search_arguments, reasoning_text, unix_now, ToolShape,
+    TranslationEvent, Value,
 };
 use crate::CompatError;
 use std::borrow::Cow;
@@ -38,6 +39,96 @@ pub fn chat_to_responses(
 // The cleaner is owned so callers can pass a temporary `Arc` without binding it.
 #[allow(clippy::needless_pass_by_value)]
 pub fn chat_to_responses_with_cleaner(
+    chat: &Value,
+    model: &str,
+    shape: &ToolShape,
+    cleaner: Option<ResponseCleaner>,
+) -> Result<Value, CompatError> {
+    let events = super::normalize::chat_to_events(chat, model, shape, cleaner)?;
+    let mut collector = ResponsesResponseCollector::new();
+    for event in &events {
+        collector.push(event);
+    }
+    collector.finish()
+}
+
+/// Collects protocol-neutral translation events into one Responses response.
+#[derive(Debug, Default)]
+pub struct ResponsesResponseCollector {
+    response: Option<Value>,
+    failure: Option<CompatError>,
+}
+
+impl ResponsesResponseCollector {
+    /// Creates an empty collector.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds one normalized translation event.
+    pub fn push(&mut self, event: &TranslationEvent) {
+        match event {
+            TranslationEvent::ResponseCompleted { response } => {
+                self.response = Some(response.clone());
+            }
+            TranslationEvent::ResponseFailed { response } => {
+                let error = response
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .map(|error| {
+                        CompatError::new(
+                            crate::ErrorKind::Upstream,
+                            error
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("upstream_error"),
+                            error
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("upstream_error"),
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("upstream Chat response failed"),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        CompatError::new(
+                            crate::ErrorKind::Upstream,
+                            "upstream_error",
+                            "upstream_error",
+                            "upstream Chat response failed",
+                        )
+                    });
+                self.failure = Some(error);
+            }
+            _ => {}
+        }
+    }
+
+    /// Finishes collection and returns the terminal Responses object.
+    ///
+    /// # Errors
+    ///
+    /// Returns the normalized upstream error when a failed event was received,
+    /// or an incomplete-stream error when no terminal event was provided.
+    pub fn finish(self) -> Result<Value, CompatError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        self.response.ok_or_else(|| {
+            CompatError::new(
+                crate::ErrorKind::IncompleteStream,
+                "incomplete_stream",
+                "upstream_error",
+                "translation events ended without a terminal response",
+            )
+        })
+    }
+}
+
+pub(crate) fn chat_to_responses_with_cleaner_legacy(
     chat: &Value,
     model: &str,
     shape: &ToolShape,

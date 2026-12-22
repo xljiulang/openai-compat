@@ -2371,6 +2371,156 @@ fn usage_prefers_direct_cache_read_over_deepseek_alias() {
     assert_eq!(usage["cache_read_input_tokens"], 30);
 }
 
+#[test]
+fn normalizer_exposes_semantic_events_for_text_and_completion() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_events".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let mut events = normalizer.push(&json!({
+        "id": "chatcmpl-events",
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 2,
+            "total_tokens": 3
+        }
+    }));
+    events.extend(normalizer.finish());
+
+    assert!(matches!(
+        events.first(),
+        Some(TranslationEvent::ResponseStarted { .. })
+    ));
+    assert!(events.iter().any(
+        |event| matches!(event, TranslationEvent::TextDelta { delta, .. } if delta == "hello")
+    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseCompleted { response }
+            if response["status"] == "completed"
+    )));
+}
+
+#[test]
+fn event_collector_matches_non_streaming_response_shape() {
+    let chat = json!({
+        "id": "chatcmpl-collected",
+        "created": 42,
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "hello" },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 2,
+            "total_tokens": 3
+        }
+    });
+    let events = chat_to_events(&chat, "model", &ToolShape::default(), None).unwrap();
+    let mut collector = ResponsesResponseCollector::new();
+    for event in &events {
+        collector.push(event);
+    }
+    let response = collector.finish().unwrap();
+
+    assert_eq!(response["status"], "completed");
+    assert_eq!(response["output"][0]["type"], "message");
+    assert_eq!(response["output"][0]["content"][0]["text"], "hello");
+    assert_eq!(response["usage"]["total_tokens"], 3);
+}
+
+#[test]
+fn normalizer_keeps_tool_identity_and_raw_argument_deltas() {
+    let shape = ToolShape::from_request(&json!({
+        "tools": [{
+            "type": "namespace",
+            "name": "fs",
+            "tools": [{ "type": "function", "name": "read" }]
+        }]
+    }));
+    let mut normalizer =
+        ChatEventNormalizer::new("resp_tool_events".to_string(), "model".to_string(), shape);
+    let mut events = normalizer.push(&json!({
+        "id": "chatcmpl-tool-events",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call-1",
+                    "function": {
+                        "name": "fs__read",
+                        "arguments": "{\"path\":"
+                    }
+                }]
+            }
+        }]
+    }));
+    events.extend(normalizer.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "function": { "arguments": "\"a.txt\"}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })));
+    events.extend(normalizer.finish());
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ToolCallStarted {
+            call_id,
+            name,
+            namespace: Some(namespace),
+            ..
+        } if call_id == "call-1" && name == "read" && namespace == "fs"
+    )));
+    let arguments = events
+        .iter()
+        .filter_map(|event| match event {
+            TranslationEvent::ToolCallArgumentsDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(arguments, "{\"path\":\"a.txt\"}");
+}
+
+#[test]
+fn normalizer_emits_one_failed_terminal_and_ignores_late_chunks() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_failure_events".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let first = normalizer.fail("upstream_network_error", "connection reset");
+    assert!(first
+        .iter()
+        .any(|event| matches!(event, TranslationEvent::ResponseFailed { .. })));
+    assert!(normalizer
+        .push(&json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "late" },
+                "finish_reason": "stop"
+            }]
+        }))
+        .is_empty());
+    assert!(normalizer.finish().is_empty());
+}
+
 fn roles(messages: &[Value]) -> Vec<&str> {
     messages
         .iter()
