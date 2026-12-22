@@ -3,11 +3,13 @@ use super::{
 };
 use bytes::Bytes;
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::Write as _;
 
 /// Stateful Chat chunk to Responses SSE renderer.
 pub struct ResponsesStream {
     normalizer: ChatEventNormalizer,
+    refusal_content_indices: HashMap<String, usize>,
 }
 
 impl ResponsesStream {
@@ -38,6 +40,7 @@ impl ResponsesStream {
                 shape,
                 cleaner,
             ),
+            refusal_content_indices: HashMap::new(),
         }
     }
 
@@ -50,60 +53,57 @@ impl ResponsesStream {
 
     /// Translates one Chat completion chunk into Responses SSE events.
     pub fn push(&mut self, chunk: &Value) -> Vec<Bytes> {
-        render_events(self.normalizer.push(chunk))
+        let events = self.normalizer.push(chunk);
+        self.render_events(events)
     }
 
     /// Emits terminal Responses SSE events exactly once.
     pub fn finish(&mut self) -> Vec<Bytes> {
-        render_events(self.normalizer.finish())
+        let events = self.normalizer.finish();
+        self.render_events(events)
     }
 
     /// Marks the response failed and emits its terminal SSE event.
     pub fn fail(&mut self, code: impl Into<String>, message: impl Into<String>) -> Vec<Bytes> {
-        render_events(self.normalizer.fail(code, message))
+        let events = self.normalizer.fail(code, message);
+        self.render_events(events)
     }
-}
 
-fn render_events(events: Vec<TranslationEvent>) -> Vec<Bytes> {
-    let mut rendered = Vec::with_capacity(events.len());
-    for event in events {
-        match event {
-            TranslationEvent::ResponseCompleted { response } => {
-                rendered.push(sse_event(
-                    "response.completed",
-                    json!({ "type": "response.completed", "response": response }),
-                ));
+    fn render_events(&mut self, events: Vec<TranslationEvent>) -> Vec<Bytes> {
+        let mut rendered = Vec::with_capacity(events.len());
+        for event in events {
+            if let TranslationEvent::MessageContentStarted {
+                item_id,
+                content_index,
+                part,
+                ..
+            } = &event
+            {
+                if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                    self.refusal_content_indices
+                        .insert(item_id.clone(), *content_index);
+                }
             }
-            TranslationEvent::ResponseIncomplete {
-                mut response,
-                reason,
-            } => {
-                response["status"] = Value::String("incomplete".to_string());
-                response["incomplete_details"] = json!({ "reason": reason });
-                rendered.push(sse_event(
-                    "response.incomplete",
-                    json!({ "type": "response.incomplete", "response": response }),
-                ));
+            rendered.extend(render_event(&event, &self.refusal_content_indices));
+            if matches!(
+                event,
+                TranslationEvent::MessageCompleted { .. }
+                    | TranslationEvent::ResponseCompleted { .. }
+                    | TranslationEvent::ResponseIncomplete { .. }
+                    | TranslationEvent::ResponseFailed { .. }
+            ) {
+                self.refusal_content_indices.clear();
             }
-            TranslationEvent::ResponseFailed {
-                mut response,
-                error,
-            } => {
-                response["status"] = Value::String("failed".to_string());
-                response["error"] = error_json(&error);
-                rendered.push(sse_event(
-                    "response.failed",
-                    json!({ "type": "response.failed", "response": response }),
-                ));
-            }
-            other => rendered.extend(render_event(&other)),
         }
+        rendered
     }
-    rendered
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
+fn render_event(
+    event: &TranslationEvent,
+    refusal_content_indices: &HashMap<String, usize>,
+) -> Vec<Bytes> {
     match event {
         TranslationEvent::ResponseStarted { response } => vec![
             sse_event(
@@ -224,16 +224,19 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
             item_id,
             output_index,
             delta,
-        } => vec![sse_event(
-            "response.refusal.delta",
-            json!({
-                "type": "response.refusal.delta",
-                "item_id": item_id,
-                "output_index": output_index,
-                "content_index": 0,
-                "delta": delta
-            }),
-        )],
+        } => {
+            let content_index = refusal_content_indices.get(item_id).copied().unwrap_or(0);
+            vec![sse_event(
+                "response.refusal.delta",
+                json!({
+                    "type": "response.refusal.delta",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": content_index,
+                    "delta": delta
+                }),
+            )]
+        }
         TranslationEvent::MessageCompleted { output_index, item } => {
             render_message_completed(*output_index, item)
         }
@@ -267,100 +270,91 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
             render_tool_completed(*output_index, item)
         }
         TranslationEvent::Usage { .. } => Vec::new(),
+        TranslationEvent::ResponseCompleted { .. }
+        | TranslationEvent::ResponseIncomplete { .. }
+        | TranslationEvent::ResponseFailed { .. } => render_terminal(event),
+    }
+}
+
+fn render_terminal(event: &TranslationEvent) -> Vec<Bytes> {
+    let (name, response) = match event {
         TranslationEvent::ResponseCompleted { response } => {
-            vec![sse_event(
-                "response.completed",
-                json!({ "type": "response.completed", "response": response }),
-            )]
+            ("response.completed", response.clone())
         }
         TranslationEvent::ResponseIncomplete { response, reason } => {
             let mut response = response.clone();
             response["status"] = Value::String("incomplete".to_string());
             response["incomplete_details"] = json!({ "reason": reason });
-            vec![sse_event(
-                "response.incomplete",
-                json!({ "type": "response.incomplete", "response": response }),
-            )]
+            ("response.incomplete", response)
         }
         TranslationEvent::ResponseFailed { response, error } => {
             let mut response = response.clone();
             response["status"] = Value::String("failed".to_string());
             response["error"] = error_json(error);
-            vec![sse_event(
-                "response.failed",
-                json!({ "type": "response.failed", "response": response }),
-            )]
+            ("response.failed", response)
         }
-    }
+        _ => return Vec::new(),
+    };
+    vec![sse_event(
+        name,
+        json!({ "type": name, "response": response }),
+    )]
 }
 
 fn render_message_completed(output_index: usize, item: &Value) -> Vec<Bytes> {
     let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-    let content = item
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|parts| parts.first());
-    let Some(content) = content else {
+    let Some(parts) = item.get("content").and_then(Value::as_array) else {
         return vec![sse_output_item_done(output_index, item)];
     };
-    if content.get("type").and_then(Value::as_str) == Some("refusal") {
-        let refusal = content
-            .get("refusal")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        vec![
-            sse_event(
-                "response.refusal.done",
-                json!({
-                    "type": "response.refusal.done",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "refusal": refusal
-                }),
-            ),
-            sse_event(
-                "response.content_part.done",
-                json!({
-                    "type": "response.content_part.done",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": content
-                }),
-            ),
-            sse_output_item_done(output_index, item),
-        ]
-    } else {
-        let text = content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        vec![
-            sse_event(
-                "response.output_text.done",
-                json!({
-                    "type": "response.output_text.done",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "text": text,
-                    "annotations": []
-                }),
-            ),
-            sse_event(
-                "response.content_part.done",
-                json!({
-                    "type": "response.content_part.done",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "part": content
-                }),
-            ),
-            sse_output_item_done(output_index, item),
-        ]
+    let mut events = Vec::new();
+    for (fallback_index, content) in parts.iter().enumerate() {
+        let content_index = fallback_index;
+        match content.get("type").and_then(Value::as_str) {
+            Some("refusal") => {
+                events.push(sse_event(
+                    "response.refusal.done",
+                    json!({
+                        "type": "response.refusal.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "refusal": content
+                            .get("refusal")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    }),
+                ));
+            }
+            _ => {
+                events.push(sse_event(
+                    "response.output_text.done",
+                    json!({
+                        "type": "response.output_text.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "text": content
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        "annotations": []
+                    }),
+                ));
+            }
+        }
+        events.push(sse_event(
+            "response.content_part.done",
+            json!({
+                "type": "response.content_part.done",
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": content_index,
+                "part": content
+            }),
+        ));
     }
+    events.push(sse_output_item_done(output_index, item));
+    events
 }
 
 fn render_tool_completed(output_index: usize, item: &Value) -> Vec<Bytes> {

@@ -7,7 +7,7 @@
 //! content and re-attached to a user message emitted right after the tool turn
 //! ends.
 
-use super::request::value_to_text;
+use super::request::message::value_to_text;
 use super::{json, TranslationOptions, Value};
 
 /// Placeholder replacing an image that was moved out of a tool result.
@@ -167,7 +167,7 @@ fn chat_media_part(
     match object.get("type").and_then(Value::as_str) {
         Some("input_image" | "image_url") => object.get("image_url").and_then(image_url_part),
         Some("input_file" | "input_audio") => {
-            super::request::chat_content_part(&Value::Object(object.clone()), options)
+            super::request::message::chat_content_part(&Value::Object(object.clone()), options)
         }
         _ => None,
     }

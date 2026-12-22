@@ -13,7 +13,8 @@ pub enum ToolCallKind {
     ToolSearch,
 }
 
-/// Protocol-neutral event emitted while translating a Chat response.
+/// Semantic event with Responses-compatible snapshots emitted while
+/// translating a Chat response.
 ///
 /// The events preserve output ordering and raw text/argument deltas. Callers
 /// may render them as Responses SSE, collect them into a complete Responses

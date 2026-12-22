@@ -40,7 +40,7 @@ pub use error::{normalize_chat_error, normalize_chat_error_text, ChatErrorInfo};
 pub use stream::reasoning_text;
 
 use inline_think::InlineThinkSplitter;
-use media::{extract_tool_output_media, flush_tool_media, image_url_part};
+use media::{extract_tool_output_media, flush_tool_media};
 use response::custom_tool_input;
 use tools::{
     collect_declared_tools, declared_tool_names, flat_namespace_name, normalize_arguments,

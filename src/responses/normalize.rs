@@ -1,6 +1,6 @@
 use super::{ResponseCleaner, ToolShape, TranslationEvent, Value};
 
-/// Stateful Chat chunk to protocol-neutral translation event normalizer.
+/// Stateful Chat chunk to semantic translation event normalizer.
 pub struct ChatEventNormalizer {
     inner: super::state::StateMachine,
 }
@@ -34,20 +34,12 @@ impl ChatEventNormalizer {
 
     /// Normalizes one Chat completion chunk.
     pub fn push(&mut self, chunk: &Value) -> Vec<TranslationEvent> {
-        self.inner
-            .push(chunk)
-            .into_iter()
-            .flat_map(event_from_raw)
-            .collect()
+        self.inner.push(chunk)
     }
 
     /// Finishes the normalized response.
     pub fn finish(&mut self) -> Vec<TranslationEvent> {
-        self.inner
-            .finish()
-            .into_iter()
-            .flat_map(event_from_raw)
-            .collect()
+        self.inner.finish()
     }
 
     /// Marks the response failed and returns its terminal events.
@@ -56,11 +48,7 @@ impl ChatEventNormalizer {
         code: impl Into<String>,
         message: impl Into<String>,
     ) -> Vec<TranslationEvent> {
-        self.inner
-            .fail(code, message)
-            .into_iter()
-            .flat_map(event_from_raw)
-            .collect()
+        self.inner.fail(code, message)
     }
 
     /// Normalizes one complete Chat completion with the same state machine
@@ -182,194 +170,4 @@ fn completion_to_chunk(chat: &Value) -> Result<Value, crate::CompatError> {
     }
     chunk.insert("choices".to_string(), Value::Array(choices));
     Ok(Value::Object(chunk))
-}
-
-fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
-    match event {
-        super::state::RawEvent::ResponseStarted { response } => {
-            vec![TranslationEvent::ResponseStarted { response }]
-        }
-        super::state::RawEvent::TextDelta {
-            item_id,
-            output_index,
-            content_index,
-            delta,
-        } => vec![TranslationEvent::TextDelta {
-            item_id,
-            output_index,
-            content_index,
-            delta,
-        }],
-        super::state::RawEvent::ReasoningDelta {
-            item_id,
-            output_index,
-            delta,
-        } => vec![TranslationEvent::ReasoningDelta {
-            item_id,
-            output_index,
-            delta,
-        }],
-        super::state::RawEvent::RefusalDelta {
-            item_id,
-            output_index,
-            delta,
-        } => vec![TranslationEvent::RefusalDelta {
-            item_id,
-            output_index,
-            delta,
-        }],
-        super::state::RawEvent::ToolCallStarted {
-            output_index,
-            item_id,
-            raw_name,
-            name,
-            namespace,
-            kind,
-            call_id,
-            extra_content,
-            item,
-        } => vec![TranslationEvent::ToolCallStarted {
-            output_index,
-            item_id,
-            raw_name,
-            name,
-            namespace,
-            kind,
-            call_id,
-            extra_content,
-            item,
-        }],
-        super::state::RawEvent::ToolCallArgumentsDelta {
-            kind,
-            item_id,
-            output_index,
-            delta,
-        } => vec![TranslationEvent::ToolCallArgumentsDelta {
-            kind,
-            item_id,
-            output_index,
-            delta,
-        }],
-        super::state::RawEvent::Completed { response } => {
-            let mut events = usage_event(&response);
-            events.push(TranslationEvent::ResponseCompleted { response });
-            events
-        }
-        super::state::RawEvent::Incomplete { response, reason } => {
-            let mut events = usage_event(&response);
-            events.push(TranslationEvent::ResponseIncomplete { response, reason });
-            events
-        }
-        super::state::RawEvent::Failed { response, error } => {
-            vec![TranslationEvent::ResponseFailed { response, error }]
-        }
-        super::state::RawEvent::Json { name, data } => event_from_json(name, &data),
-    }
-}
-
-fn event_from_json(name: &'static str, data: &Value) -> Vec<TranslationEvent> {
-    match name {
-        "response.output_item.added" => {
-            let Some(item) = data.get("item").cloned() else {
-                return Vec::new();
-            };
-            let output_index = data
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .and_then(|index| usize::try_from(index).ok())
-                .unwrap_or(0);
-            let item_id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            match item.get("type").and_then(Value::as_str) {
-                Some("reasoning") => vec![TranslationEvent::ReasoningStarted {
-                    output_index,
-                    item_id,
-                    item,
-                }],
-                Some("message") => vec![TranslationEvent::MessageStarted {
-                    output_index,
-                    item_id,
-                    item,
-                }],
-                _ => Vec::new(),
-            }
-        }
-        "response.reasoning_summary_part.added" => {
-            vec![TranslationEvent::ReasoningPartStarted {
-                item_id: data
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                output_index: output_index(data),
-                summary_index: data
-                    .get("summary_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .unwrap_or(0),
-                part: data.get("part").cloned().unwrap_or(Value::Null),
-            }]
-        }
-        "response.content_part.added" => {
-            vec![TranslationEvent::MessageContentStarted {
-                item_id: data
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                output_index: output_index(data),
-                content_index: content_index(data),
-                part: data.get("part").cloned().unwrap_or(Value::Null),
-            }]
-        }
-        "response.output_item.done" => {
-            let Some(item) = data.get("item").cloned() else {
-                return Vec::new();
-            };
-            match item.get("type").and_then(Value::as_str) {
-                Some("reasoning") => vec![TranslationEvent::ReasoningCompleted {
-                    output_index: output_index(data),
-                    item,
-                }],
-                Some("message") => vec![TranslationEvent::MessageCompleted {
-                    output_index: output_index(data),
-                    item,
-                }],
-                Some("function_call" | "custom_tool_call" | "tool_search_call") => {
-                    vec![TranslationEvent::ToolCallCompleted {
-                        output_index: output_index(data),
-                        item,
-                    }]
-                }
-                _ => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn usage_event(response: &Value) -> Vec<TranslationEvent> {
-    response
-        .get("usage")
-        .filter(|usage| !usage.is_null())
-        .cloned()
-        .map(|usage| vec![TranslationEvent::Usage { usage }])
-        .unwrap_or_default()
-}
-
-fn output_index(data: &Value) -> usize {
-    data.get("output_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
-        .unwrap_or(0)
-}
-
-fn content_index(data: &Value) -> usize {
-    data.get("content_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
-        .unwrap_or(0)
 }

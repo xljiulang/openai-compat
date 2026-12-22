@@ -55,7 +55,7 @@ pub fn chat_to_responses_with_cleaner(
     collector.finish()
 }
 
-/// Collects protocol-neutral translation events into one Responses response.
+/// Collects semantic translation events into one Responses response.
 #[derive(Debug, Default)]
 pub struct ResponsesResponseCollector {
     response: Option<Value>,
@@ -98,7 +98,7 @@ impl ResponsesResponseCollector {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        let mut response = self.response.ok_or_else(|| {
+        let response = self.response.ok_or_else(|| {
             CompatError::new(
                 crate::ErrorKind::IncompleteStream,
                 "incomplete_stream",
@@ -106,37 +106,7 @@ impl ResponsesResponseCollector {
                 "translation events ended without a terminal response",
             )
         })?;
-        merge_adjacent_message_items(&mut response);
         Ok(response)
-    }
-}
-
-fn merge_adjacent_message_items(response: &mut Value) {
-    let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let mut index = 0;
-    while index + 1 < output.len() {
-        let can_merge = output[index].get("type").and_then(Value::as_str) == Some("message")
-            && output[index + 1].get("type").and_then(Value::as_str) == Some("message")
-            && output[index].get("role").and_then(Value::as_str)
-                == output[index + 1].get("role").and_then(Value::as_str);
-        if !can_merge {
-            index += 1;
-            continue;
-        }
-        let next_content = output[index + 1]
-            .get("content")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(content) = output[index]
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-        {
-            content.extend(next_content);
-        }
-        output.remove(index + 1);
     }
 }
 

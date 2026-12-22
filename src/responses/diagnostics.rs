@@ -1,11 +1,12 @@
-//! Observability for Responses features the translation layer drops.
+//! Structured observability for Responses features changed by translation.
 //!
-//! `responses_to_chat` is a pure function with no logger, so a request can lose
-//! items, content parts or whole tool declarations without anything appearing
-//! in the log. A caller can inspect [`super::PreparedResponses::ignored`] or call
-//! [`ignored_feature_details`] once per request to record that degradation.
+//! The request is scanned once. Disposition sorting, compatibility string
+//! projections, validation and host logging all consume the same structured
+//! decisions.
 
-use super::request::{is_compaction_turn, is_handled_input_type, text_format_kind};
+use super::request::text::text_format_kind;
+use super::request::{is_compaction_turn, is_handled_input_type};
+use super::tools::ToolNote;
 use super::{collect_declared_tools, DeclaredTools, TranslationOptions, Value};
 
 /// How a Responses feature was handled by the Chat translation layer.
@@ -96,69 +97,228 @@ pub(super) fn feature_diagnostics_from_declared(
     options: TranslationOptions,
     declared: &DeclaredTools,
 ) -> Vec<FeatureDiagnostic> {
-    let mut diagnostics = ignored_feature_details_from_declared(request, options, declared)
-        .into_iter()
-        .map(|detail| diagnostic_from_detail(&detail))
-        .collect::<Vec<_>>();
-
-    for (feature, disposition, reason, blocking) in lifecycle_diagnostics(request) {
-        diagnostics.retain(|diagnostic| diagnostic.feature != feature);
+    let mut diagnostics = Vec::new();
+    collect_request_fields(request, &mut diagnostics);
+    collect_input_items(request, &mut diagnostics, options);
+    collect_content_parts(request, &mut diagnostics, options);
+    collect_tool_notes(declared, &mut diagnostics);
+    collect_text_format(request, &mut diagnostics);
+    if is_compaction_turn(request) && request.get("tools").is_some() {
         diagnostics.push(FeatureDiagnostic {
-            feature,
-            disposition,
-            reason,
-            blocking,
+            feature: "tools.suppressed_by_compaction".to_string(),
+            disposition: FeatureDisposition::Ignored,
+            reason: "tools.suppressed_by_compaction".to_string(),
+            blocking: false,
         });
     }
+    diagnostics.extend(lifecycle_diagnostics(request));
     if let Some(diagnostic) = hosted_orphan_diagnostic(request) {
         diagnostics.push(diagnostic);
     }
-    diagnostics.sort_by(|left, right| left.feature.cmp(&right.feature));
-    diagnostics.dedup_by(|left, right| {
-        left.feature == right.feature
-            && left.disposition == right.disposition
-            && left.reason == right.reason
-            && left.blocking == right.blocking
-    });
-    diagnostics
+    normalize_diagnostics(diagnostics)
 }
 
-fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
-    let feature = if let Some(name) = detail.strip_prefix("input.item_degraded:") {
-        media_or_hosted_feature(name)
-    } else if let Some(name) = detail.strip_prefix("content.part_degraded:") {
-        media_or_hosted_feature(name)
-    } else if let Some(name) = detail.strip_prefix("content.part:") {
-        media_or_hosted_feature(name)
-    } else if let Some(name) = detail.strip_prefix("tools.ignored:") {
-        if is_hosted_name(name) {
-            format!("hosted:{name}")
-        } else {
-            name.to_string()
-        }
-    } else {
-        detail
-            .strip_prefix("request.field:")
-            .or_else(|| detail.strip_prefix("input.item:"))
-            .or_else(|| detail.strip_prefix("tools.ignored:"))
-            .unwrap_or(detail)
-            .to_string()
-    };
-    let degraded = detail.contains("_degraded")
-        || detail.starts_with("content.part:")
-        || detail == "request.field:conversation"
-        || detail == "request.field:truncation"
-        || detail == "request.field:prompt";
+pub(super) fn ignored_feature_details_from_diagnostics(
+    diagnostics: &[FeatureDiagnostic],
+) -> Vec<String> {
+    let mut details = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.disposition != FeatureDisposition::Forwarded)
+        .filter(|diagnostic| {
+            diagnostic.disposition != FeatureDisposition::Rejected
+                || UNHANDLED_REQUEST_FIELDS.contains(&diagnostic.feature.as_str())
+        })
+        .map(|diagnostic| {
+            if diagnostic.disposition == FeatureDisposition::Rejected {
+                format!("request.field:{}", diagnostic.feature)
+            } else {
+                diagnostic.reason.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    details.sort();
+    details.dedup();
+    details
+}
+
+pub(super) fn ignored_feature_details_from_declared(
+    request: &Value,
+    options: TranslationOptions,
+    declared: &DeclaredTools,
+) -> Vec<String> {
+    let diagnostics = feature_diagnostics_from_declared(request, options, declared);
+    ignored_feature_details_from_diagnostics(&diagnostics)
+}
+
+fn ignored(feature: impl Into<String>, reason: impl Into<String>) -> FeatureDiagnostic {
     FeatureDiagnostic {
-        feature,
-        disposition: if degraded {
-            FeatureDisposition::Degraded
-        } else {
-            FeatureDisposition::Ignored
-        },
-        reason: detail.to_string(),
+        feature: feature.into(),
+        disposition: FeatureDisposition::Ignored,
+        reason: reason.into(),
         blocking: false,
     }
+}
+
+fn degraded(feature: impl Into<String>, reason: impl Into<String>) -> FeatureDiagnostic {
+    FeatureDiagnostic {
+        feature: feature.into(),
+        disposition: FeatureDisposition::Degraded,
+        reason: reason.into(),
+        blocking: false,
+    }
+}
+
+fn rejected(feature: impl Into<String>, reason: impl Into<String>) -> FeatureDiagnostic {
+    FeatureDiagnostic {
+        feature: feature.into(),
+        disposition: FeatureDisposition::Rejected,
+        reason: reason.into(),
+        blocking: true,
+    }
+}
+
+fn collect_request_fields(request: &Value, diagnostics: &mut Vec<FeatureDiagnostic>) {
+    for field in UNHANDLED_REQUEST_FIELDS {
+        if request.get(field).is_some_and(|value| !value.is_null()) {
+            let reason = format!("request.field:{field}");
+            let diagnostic = match field {
+                "conversation" | "truncation" | "prompt" => degraded(field, reason),
+                _ => ignored(field, reason),
+            };
+            diagnostics.push(diagnostic);
+        }
+    }
+}
+
+fn collect_input_items(
+    request: &Value,
+    diagnostics: &mut Vec<FeatureDiagnostic>,
+    options: TranslationOptions,
+) {
+    let Some(items) = request.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let Some(object) = item.as_object() else {
+            diagnostics.push(ignored("non_object", "input.item:non_object"));
+            continue;
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some(name) => {
+                if !is_handled_input_type(name) {
+                    diagnostics.push(ignored(name, format!("input.item:{name}")));
+                } else if name == "input_file" && !options.supports_file_input() {
+                    diagnostics.push(media_diagnostic(
+                        "input_file_unsupported",
+                        "input.item_degraded:input_file_unsupported",
+                    ));
+                } else if name == "input_audio" && !options.supports_audio_input() {
+                    diagnostics.push(media_diagnostic(
+                        "input_audio_unsupported",
+                        "input.item_degraded:input_audio_unsupported",
+                    ));
+                } else if name == "input_image"
+                    && object.get("image_url").is_none_or(Value::is_null)
+                {
+                    if object.get("file_id").and_then(Value::as_str).is_some() {
+                        diagnostics.push(media_diagnostic(
+                            "input_image_file_id",
+                            "input.item_degraded:input_image_file_id",
+                        ));
+                    } else {
+                        diagnostics.push(ignored(
+                            "input_image_unavailable",
+                            "input.item_degraded:input_image_unavailable",
+                        ));
+                    }
+                } else if name == "input_image"
+                    && !options.media_capabilities().supports_image_url()
+                {
+                    diagnostics.push(media_diagnostic(
+                        "input_image_url_unsupported",
+                        "input.item_degraded:input_image_url_unsupported",
+                    ));
+                } else if super::request::DEGRADED_INPUT_TYPES.contains(&name) {
+                    diagnostics.push(media_degraded(name, &format!("input.item_degraded:{name}")));
+                }
+            }
+            // An item without a type is treated as a message only when it
+            // carries a role, matching the fallback in `translate_input_items`.
+            None if !object.contains_key("role") => {
+                diagnostics.push(ignored("none", "input.item:none"));
+            }
+            None => {}
+        }
+    }
+}
+
+fn collect_content_parts(
+    request: &Value,
+    diagnostics: &mut Vec<FeatureDiagnostic>,
+    options: TranslationOptions,
+) {
+    let Some(items) = request.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("text").and_then(Value::as_str).is_some() {
+                continue;
+            }
+            match part.get("type").and_then(Value::as_str) {
+                Some("input_file") if !options.supports_file_input() => {
+                    diagnostics.push(media_degraded(
+                        "input_file_unsupported",
+                        "content.part:input_file_unsupported",
+                    ));
+                }
+                Some("input_audio") if !options.supports_audio_input() => {
+                    diagnostics.push(media_degraded(
+                        "input_audio_unsupported",
+                        "content.part:input_audio_unsupported",
+                    ));
+                }
+                Some("input_image") if part.get("image_url").is_none_or(Value::is_null) => {
+                    if part.get("file_id").and_then(Value::as_str).is_some() {
+                        diagnostics.push(media_degraded(
+                            "input_image_file_id",
+                            "content.part_degraded:input_image_file_id",
+                        ));
+                    } else {
+                        diagnostics.push(media_degraded(
+                            "input_image_unavailable",
+                            "content.part_degraded:input_image_unavailable",
+                        ));
+                    }
+                }
+                Some("input_image") if !options.media_capabilities().supports_image_url() => {
+                    diagnostics.push(media_degraded(
+                        "input_image_url_unsupported",
+                        "content.part:input_image_url_unsupported",
+                    ));
+                }
+                Some(name) if HANDLED_CONTENT_PARTS.contains(&name) => {}
+                Some(name) => {
+                    diagnostics.push(degraded(
+                        media_or_hosted_feature(name),
+                        format!("content.part:{name}"),
+                    ));
+                }
+                None => diagnostics.push(ignored("none", "content.part:none")),
+            }
+        }
+    }
+}
+
+fn media_diagnostic(name: &str, reason: &str) -> FeatureDiagnostic {
+    degraded(media_or_hosted_feature(name), reason)
+}
+
+fn media_degraded(name: &str, reason: &str) -> FeatureDiagnostic {
+    degraded(media_or_hosted_feature(name), reason)
 }
 
 fn media_or_hosted_feature(name: &str) -> String {
@@ -186,6 +346,36 @@ fn is_hosted_name(name: &str) -> bool {
     )
 }
 
+fn collect_tool_notes(declared: &DeclaredTools, diagnostics: &mut Vec<FeatureDiagnostic>) {
+    for note in &declared.notes {
+        let diagnostic = match note {
+            ToolNote::Ignored { kind } => ignored(
+                if is_hosted_name(kind) {
+                    format!("hosted:{kind}")
+                } else {
+                    kind.clone()
+                },
+                format!("tools.ignored:{kind}"),
+            ),
+            ToolNote::Duplicate {
+                name,
+                kept,
+                dropped,
+            } => {
+                let reason = format!("tools.duplicate:{name} kept={kept} dropped={dropped}");
+                ignored(reason.clone(), reason)
+            }
+        };
+        diagnostics.push(diagnostic);
+    }
+}
+
+fn collect_text_format(request: &Value, diagnostics: &mut Vec<FeatureDiagnostic>) {
+    if let Some(reason) = text_format_kind(request).details() {
+        diagnostics.push(ignored(reason.clone(), reason));
+    }
+}
+
 fn hosted_orphan_diagnostic(request: &Value) -> Option<FeatureDiagnostic> {
     let items = request.get("input").and_then(Value::as_array)?;
     let known_calls = items
@@ -209,163 +399,70 @@ fn hosted_orphan_diagnostic(request: &Value) -> Option<FeatureDiagnostic> {
             .and_then(Value::as_str)
             .is_some_and(|call_id| known_calls.contains(call_id))
     });
-    has_orphan.then(|| FeatureDiagnostic {
-        feature: "hosted:orphan_output".to_string(),
-        disposition: FeatureDisposition::Degraded,
-        reason: "hosted tool output has no matching hosted call in history".to_string(),
-        blocking: false,
+    has_orphan.then(|| {
+        degraded(
+            "hosted:orphan_output",
+            "hosted tool output has no matching hosted call in history",
+        )
     })
 }
 
-fn lifecycle_diagnostics(request: &Value) -> Vec<(String, FeatureDisposition, String, bool)> {
+fn lifecycle_diagnostics(request: &Value) -> Vec<FeatureDiagnostic> {
     let mut diagnostics = Vec::new();
     if request
         .get("background")
         .is_some_and(|value| value.as_bool() == Some(true))
     {
-        diagnostics.push((
-            "background".to_string(),
-            FeatureDisposition::Rejected,
-            "background execution is not available on a Chat upstream".to_string(),
-            true,
+        diagnostics.push(rejected(
+            "background",
+            "background execution is not available on a Chat upstream",
         ));
     } else if request
         .get("background")
         .is_some_and(|value| !value.is_null())
     {
-        diagnostics.push((
-            "background".to_string(),
-            FeatureDisposition::Ignored,
-            "background=false has no effect on a Chat upstream".to_string(),
-            false,
-        ));
+        diagnostics.push(ignored("background", "request.field:background"));
     }
     if request
         .get("previous_response_id")
         .is_some_and(|value| !value.is_null())
     {
-        diagnostics.push((
-            "previous_response_id".to_string(),
-            FeatureDisposition::Rejected,
-            "Responses history is not stored by the stateless Chat adapter".to_string(),
-            true,
+        diagnostics.push(rejected(
+            "previous_response_id",
+            "Responses history is not stored by the stateless Chat adapter",
         ));
     }
     if request
         .get("max_tool_calls")
         .is_some_and(|value| !value.is_null())
     {
-        diagnostics.push((
-            "max_tool_calls".to_string(),
-            FeatureDisposition::Rejected,
-            "Chat upstream cannot enforce max_tool_calls".to_string(),
-            true,
+        diagnostics.push(rejected(
+            "max_tool_calls",
+            "Chat upstream cannot enforce max_tool_calls",
         ));
     }
     diagnostics
 }
 
-pub(super) fn ignored_feature_details_from_declared(
-    request: &Value,
-    options: TranslationOptions,
-    declared: &DeclaredTools,
-) -> Vec<String> {
-    let mut details = Vec::new();
-    collect_input_items(request, &mut details, options);
-    collect_content_parts(request, &mut details, options);
-    collect_request_fields(request, &mut details);
-    details.extend(declared.notes.iter().cloned());
-    details.extend(text_format_kind(request).details());
-    if is_compaction_turn(request) && request.get("tools").is_some() {
-        details.push("tools.suppressed_by_compaction".to_string());
-    }
-    details.sort();
-    details.dedup();
-    details
+fn normalize_diagnostics(mut diagnostics: Vec<FeatureDiagnostic>) -> Vec<FeatureDiagnostic> {
+    diagnostics.sort_by(|left, right| {
+        left.feature
+            .cmp(&right.feature)
+            .then_with(|| {
+                disposition_rank(left.disposition).cmp(&disposition_rank(right.disposition))
+            })
+            .then_with(|| right.blocking.cmp(&left.blocking))
+            .then_with(|| left.reason.cmp(&right.reason))
+    });
+    diagnostics.dedup_by(|later, earlier| later.feature == earlier.feature);
+    diagnostics
 }
 
-fn collect_request_fields(request: &Value, details: &mut Vec<String>) {
-    for field in UNHANDLED_REQUEST_FIELDS {
-        if request.get(field).is_some_and(|value| !value.is_null()) {
-            details.push(format!("request.field:{field}"));
-        }
-    }
-}
-
-fn collect_input_items(request: &Value, details: &mut Vec<String>, options: TranslationOptions) {
-    let Some(items) = request.get("input").and_then(Value::as_array) else {
-        return;
-    };
-    for item in items {
-        let Some(object) = item.as_object() else {
-            details.push("input.item:non_object".to_string());
-            continue;
-        };
-        match object.get("type").and_then(Value::as_str) {
-            Some(name) => {
-                if !is_handled_input_type(name) {
-                    details.push(format!("input.item:{name}"));
-                } else if name == "input_file" && !options.supports_file_input() {
-                    details.push("input.item_degraded:input_file_unsupported".to_string());
-                } else if name == "input_audio" && !options.supports_audio_input() {
-                    details.push("input.item_degraded:input_audio_unsupported".to_string());
-                } else if name == "input_image"
-                    && object.get("image_url").is_none_or(Value::is_null)
-                {
-                    if object.get("file_id").and_then(Value::as_str).is_some() {
-                        details.push("input.item_degraded:input_image_file_id".to_string());
-                    } else {
-                        details.push("input.item_degraded:input_image_unavailable".to_string());
-                    }
-                } else if name == "input_image"
-                    && !options.media_capabilities().supports_image_url()
-                {
-                    details.push("input.item_degraded:input_image_url_unsupported".to_string());
-                } else if super::request::DEGRADED_INPUT_TYPES.contains(&name) {
-                    details.push(format!("input.item_degraded:{name}"));
-                }
-            }
-            // An item without a type is treated as a message only when it
-            // carries a role, matching the fallback in `translate_input_items`.
-            None if !object.contains_key("role") => details.push("input.item:none".to_string()),
-            None => {}
-        }
-    }
-}
-
-fn collect_content_parts(request: &Value, details: &mut Vec<String>, options: TranslationOptions) {
-    let Some(items) = request.get("input").and_then(Value::as_array) else {
-        return;
-    };
-    for item in items {
-        let Some(parts) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for part in parts {
-            if part.get("text").and_then(Value::as_str).is_some() {
-                continue;
-            }
-            match part.get("type").and_then(Value::as_str) {
-                Some("input_file") if !options.supports_file_input() => {
-                    details.push("content.part:input_file_unsupported".to_string());
-                }
-                Some("input_audio") if !options.supports_audio_input() => {
-                    details.push("content.part:input_audio_unsupported".to_string());
-                }
-                Some("input_image") if part.get("image_url").is_none_or(Value::is_null) => {
-                    if part.get("file_id").and_then(Value::as_str).is_some() {
-                        details.push("content.part_degraded:input_image_file_id".to_string());
-                    } else {
-                        details.push("content.part_degraded:input_image_unavailable".to_string());
-                    }
-                }
-                Some("input_image") if !options.media_capabilities().supports_image_url() => {
-                    details.push("content.part:input_image_url_unsupported".to_string());
-                }
-                Some(name) if HANDLED_CONTENT_PARTS.contains(&name) => {}
-                Some(name) => details.push(format!("content.part:{name}")),
-                None => details.push("content.part:none".to_string()),
-            }
-        }
+fn disposition_rank(disposition: FeatureDisposition) -> u8 {
+    match disposition {
+        FeatureDisposition::Rejected => 0,
+        FeatureDisposition::Degraded => 1,
+        FeatureDisposition::Ignored => 2,
+        FeatureDisposition::Forwarded => 3,
     }
 }

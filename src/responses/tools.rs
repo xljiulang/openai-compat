@@ -27,9 +27,21 @@ pub(super) struct DeclaredTools {
     /// prefix must stay byte-stable for upstream prefix caching.
     pub(super) tools: Vec<Value>,
     /// Name collisions and unrecognized carriers, surfaced by diagnostics.
-    pub(super) notes: Vec<String>,
+    pub(super) notes: Vec<ToolNote>,
     /// Names that collide with a synthetic tool injected by this crate.
     pub(super) reserved_conflicts: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(super) enum ToolNote {
+    Ignored {
+        kind: String,
+    },
+    Duplicate {
+        name: String,
+        kept: &'static str,
+        dropped: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,7 +159,9 @@ fn note_unnamed_tool(tool: &Value, declared: &mut DeclaredTools) {
         .and_then(Value::as_str)
         .filter(|kind| !kind.is_empty())
     {
-        declared.notes.push(format!("tools.ignored:{kind}"));
+        declared.notes.push(ToolNote::Ignored {
+            kind: kind.to_string(),
+        });
     }
 }
 
@@ -158,11 +172,11 @@ fn admit(
     declared: &mut DeclaredTools,
 ) -> bool {
     if let Some(kept) = seen.get(flat) {
-        declared.notes.push(format!(
-            "tools.duplicate:{flat} kept={} dropped={}",
-            kept.label(),
-            source.label()
-        ));
+        declared.notes.push(ToolNote::Duplicate {
+            name: flat.to_string(),
+            kept: kept.label(),
+            dropped: source.label(),
+        });
         return false;
     }
     seen.insert(flat.to_string(), source);
