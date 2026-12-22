@@ -238,7 +238,13 @@ impl PreparedResponses {
         &self.unsupported
     }
 
-    /// Returns structured decisions for lifecycle and untranslated features.
+    /// Returns non-blocking structured decisions for lifecycle and untranslated
+    /// features.
+    ///
+    /// Blocking features are returned as [`CompatError`] by
+    /// [`prepare_responses`] and are therefore not present in a prepared
+    /// request. Use [`crate::responses::feature_diagnostics`] when callers need
+    /// to inspect every disposition before validation.
     #[must_use]
     pub fn diagnostics(&self) -> &[FeatureDiagnostic] {
         &self.diagnostics
@@ -267,9 +273,7 @@ pub fn responses_to_chat_with_options(
     options: TranslationOptions,
 ) -> Result<Value, CompatError> {
     validate_single_choice(request)?;
-    let declared = collect_declared_tools(request);
-    validate_declared_tools(&declared)?;
-    let shape = ToolShape::from_declared(&declared.tools);
+    let (declared, shape, _diagnostics) = prepare_translation_parts(request, options)?;
     responses_to_chat_with_parts(request, want_stream, options, &declared, &shape)
 }
 
@@ -412,13 +416,7 @@ pub fn prepare_responses(
     options: TranslationOptions,
 ) -> Result<PreparedResponses, CompatError> {
     validate_single_choice(request)?;
-    let declared = collect_declared_tools(request);
-    validate_declared_tools(&declared)?;
-    let shape = ToolShape::from_declared(&declared.tools);
-    let diagnostics = crate::responses::diagnostics::feature_diagnostics_from_declared(
-        request, options, &declared,
-    );
-    validate_blocking_diagnostics(&diagnostics)?;
+    let (declared, shape, diagnostics) = prepare_translation_parts(request, options)?;
     let chat = responses_to_chat_from_declared(request, want_stream, options, &declared, &shape)?;
     let ignored = crate::responses::diagnostics::ignored_feature_details_from_declared(
         request, options, &declared,
@@ -431,6 +429,20 @@ pub fn prepare_responses(
         unsupported,
         diagnostics,
     })
+}
+
+fn prepare_translation_parts(
+    request: &Value,
+    options: TranslationOptions,
+) -> Result<(DeclaredTools, ToolShape, Vec<FeatureDiagnostic>), CompatError> {
+    let declared = collect_declared_tools(request);
+    validate_declared_tools(&declared)?;
+    let shape = ToolShape::from_declared(&declared.tools);
+    let diagnostics = crate::responses::diagnostics::feature_diagnostics_from_declared(
+        request, options, &declared,
+    );
+    validate_blocking_diagnostics(&diagnostics)?;
+    Ok((declared, shape, diagnostics))
 }
 
 fn validate_blocking_diagnostics(diagnostics: &[FeatureDiagnostic]) -> Result<(), CompatError> {

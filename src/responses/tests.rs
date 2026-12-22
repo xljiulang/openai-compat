@@ -2482,11 +2482,15 @@ fn normalizer_keeps_tool_identity_and_raw_argument_deltas() {
     assert!(events.iter().any(|event| matches!(
         event,
         TranslationEvent::ToolCallStarted {
+            raw_name,
             call_id,
             name,
             namespace: Some(namespace),
             ..
-        } if call_id == "call-1" && name == "read" && namespace == "fs"
+        } if call_id == "call-1"
+            && raw_name == "fs__read"
+            && name == "read"
+            && namespace == "fs"
     )));
     let arguments = events
         .iter()
@@ -2496,6 +2500,81 @@ fn normalizer_keeps_tool_identity_and_raw_argument_deltas() {
         })
         .collect::<String>();
     assert_eq!(arguments, "{\"path\":\"a.txt\"}");
+}
+
+#[test]
+fn tool_search_argument_deltas_keep_their_kind_and_do_not_render_as_function_calls() {
+    let shape = ToolShape::from_request(&json!({
+        "tools": [{ "type": "tool_search" }]
+    }));
+    let chunks = [
+        json!({
+            "id": "chatcmpl-tool-search-events",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-search",
+                        "function": {
+                            "name": "openai_compat_tool_search",
+                            "arguments": "{\"query\":\"CNB "
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": { "arguments": "models\"}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+    ];
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_tool_search_events".to_string(),
+        "model".to_string(),
+        shape.clone(),
+    );
+    let mut events = normalizer.push(&chunks[0]);
+    events.extend(normalizer.push(&chunks[1]));
+    events.extend(normalizer.finish());
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ToolCallArgumentsDelta {
+            kind: ToolCallKind::ToolSearch,
+            delta,
+            ..
+        } if delta.contains("CNB")
+    )));
+
+    let mut stream = ResponsesStream::with_shape(
+        "resp_tool_search_sse".to_string(),
+        "model".to_string(),
+        shape,
+    );
+    let mut sse = stream.push(&chunks[0]);
+    sse.extend(stream.push(&chunks[1]));
+    sse.extend(stream.finish());
+    assert_eq!(
+        named_events(&sse, "response.function_call_arguments.delta"),
+        Vec::<Value>::new()
+    );
+    let done = named_events(&sse, "response.output_item.done");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["item"]["type"], "tool_search_call");
+    assert_eq!(
+        done[0]["item"]["arguments"],
+        json!({ "query": "CNB models" })
+    );
 }
 
 #[test]
@@ -2613,16 +2692,17 @@ fn normalizer_emits_one_failed_terminal_and_ignores_late_chunks() {
     assert!(first
         .iter()
         .any(|event| matches!(event, TranslationEvent::ResponseFailed { .. })));
-    assert!(normalizer
-        .push(&json!({
+    assert_eq!(
+        normalizer.push(&json!({
             "choices": [{
                 "index": 0,
                 "delta": { "content": "late" },
                 "finish_reason": "stop"
             }]
-        }))
-        .is_empty());
-    assert!(normalizer.finish().is_empty());
+        })),
+        Vec::new()
+    );
+    assert_eq!(normalizer.finish(), Vec::new());
 }
 
 #[test]
@@ -2815,10 +2895,14 @@ fn blocking_lifecycle_features_return_structured_unsupported_errors() {
             "model": "model",
             field: value
         });
-        let error = prepare_responses(&request, false, TranslationOptions::default()).unwrap_err();
-        assert_eq!(error.code(), "unsupported_feature");
-        assert_eq!(error.error_type(), "invalid_request_error");
-        assert_eq!(error.param(), Some(field));
+        let prepared_error =
+            prepare_responses(&request, false, TranslationOptions::default()).unwrap_err();
+        let translated_error = responses_to_chat(&request, false).unwrap_err();
+        for error in [prepared_error, translated_error] {
+            assert_eq!(error.code(), "unsupported_feature");
+            assert_eq!(error.error_type(), "invalid_request_error");
+            assert_eq!(error.param(), Some(field));
+        }
     }
 }
 
@@ -2832,7 +2916,7 @@ fn null_lifecycle_fields_do_not_create_diagnostics_or_rejections() {
         "conversation": null
     });
     let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
-    assert!(prepared.diagnostics().is_empty());
+    assert_eq!(prepared.diagnostics(), []);
 }
 
 #[test]

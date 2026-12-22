@@ -7,10 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
+### Fixed
+
+- Tool-start events now retain the upstream Chat tool name separately from the
+  restored Responses name and namespace.
+- Tool-search argument deltas keep their `ToolSearch` kind and no longer render
+  as ordinary function-call SSE events.
+- `responses_to_chat` now applies the same blocking lifecycle-feature
+  validation as `prepare_responses`.
+- Removed the obsolete duplicate non-streaming translation implementation and
+  restored the strict pedantic clippy gate.
+
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - Added structured `FeatureDiagnostic` / `FeatureDisposition` reporting for
   Responses lifecycle fields.
+- Added `MediaCapabilities` for structured image URL, file and audio input
+  capability declarations; unresolved `file_id` media now degrades explicitly.
+- Added the public `TranslationEvent` API and `ChatEventNormalizer` for
+  fine-grained, protocol-neutral Chat-to-Responses translation events.
+- Added `ResponsesResponseCollector` and `chat_to_events` so callers can
+  collect the same event stream into a complete Responses object.
 
 ### Changed
 
@@ -21,20 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return `unsupported_feature` with the field name in `param`.
 - Hosted tool items are preserved as typed canonical-JSON context blocks
   instead of being converted into executable Chat tool calls.
-- Added `MediaCapabilities` for structured image URL, file and audio input
-  capability declarations; unresolved `file_id` media now degrades explicitly.
-
-## [0.4.0] - 2026-12-22
-
-### Added
-
-- Added the public `TranslationEvent` API and `ChatEventNormalizer` for
-  fine-grained, protocol-neutral Chat-to-Responses translation events.
-- Added `ResponsesResponseCollector` and `chat_to_events` so callers can
-  collect the same event stream into a complete Responses object.
-
-### Changed
-
 - `chat_to_responses` now routes through the event normalization and collection
   layer while preserving its existing output and error contract.
 - Streaming and non-streaming translation share the same semantic event
@@ -178,7 +185,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools, media relocation, reasoning extraction, compaction handling and usage
   mapping.
 
-[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/xljiulang/openai-compat/releases/tag/v0.4.1
+[0.4.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.4.0
 [0.3.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.3.0
 [0.2.4]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.4
 [0.2.3]: https://github.com/xljiulang/openai-compat/releases/tag/v0.2.3

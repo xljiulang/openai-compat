@@ -38,7 +38,7 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.4.0" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.4.1" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。
@@ -184,13 +184,16 @@ let terminal = normalizer.finish();
   `call_<index>`。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
   `{"query": ...}`。
 - `PreparedResponses::diagnostics()` 提供结构化的
-  `FeatureDiagnostic`（`Ignored`、`Degraded`、`Rejected` 等处置类型），
-  `ignored()` 与 `unsupported()` 仍保留兼容访问器。
+  `FeatureDiagnostic`，只包含允许继续处理的 `Ignored` 与 `Degraded` 项；
+  阻断项在准备阶段通过 `CompatError` 返回。独立调用
+  `feature_diagnostics()` 可以查看全部处置类型。`ignored()` 与
+  `unsupported()` 仍保留兼容访问器。
 - `store`、`include`、`safety_identifier` 会被记录为 `Ignored`；
   `conversation`、`truncation`、`prompt` 会被记录为 `Degraded`。
   `background=true`、`previous_response_id` 和非空 `max_tool_calls` 无法由
   无状态 Chat 上游安全表达，会返回 `unsupported_feature`，并将字段名放在
-  `param` 中。值为 `null` 的字段不产生诊断。
+  `param` 中；`prepare_responses` 与低层 `responses_to_chat` 执行相同校验。
+  值为 `null` 的字段不产生诊断。
 - `web_search_call`、`computer_call`、`mcp_call`、`mcp_list_tools` 和
   `local_shell_call` 等 hosted item 会按原始顺序写入
   `[openai_compat hosted_item ...]` 上下文块；hosted output 通过 `call_id`
@@ -220,7 +223,7 @@ let terminal = normalizer.finish();
 `Arc<dyn Fn(&str) -> String + Send + Sync>`，可以捕获请求级配置，会在非流式
 内容以及每个流式文本增量上被调用。
 
-当前版本为 `0.4.0`，仍处于 pre-1.0。可能新增字段或变体的公共结构与枚举标记为
+当前版本为 `0.4.1`，仍处于 pre-1.0。可能新增字段或变体的公共结构与枚举标记为
 `#[non_exhaustive]`，请优先使用访问器而不是直接读写字段；破坏性变更会提升
 minor 版本。
 

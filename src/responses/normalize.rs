@@ -1,4 +1,4 @@
-use super::{ResponseCleaner, ToolCallKind, ToolShape, TranslationEvent, Value};
+use super::{ResponseCleaner, ToolShape, TranslationEvent, Value};
 
 /// Stateful Chat chunk to protocol-neutral translation event normalizer.
 pub struct ChatEventNormalizer {
@@ -65,6 +65,11 @@ impl ChatEventNormalizer {
 
     /// Normalizes one complete Chat completion with the same state machine
     /// used for streaming chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a compatibility error when the input is not a JSON object or
+    /// when translation fails validation.
     pub fn push_completion(
         &mut self,
         chat: &Value,
@@ -78,6 +83,11 @@ impl ChatEventNormalizer {
 
 /// Translates a complete Chat response into the same semantic events emitted
 /// by [`ChatEventNormalizer`].
+///
+/// # Errors
+///
+/// Returns a compatibility error when the input is not a JSON object or when
+/// translation fails validation.
 pub fn chat_to_events(
     chat: &Value,
     model: &str,
@@ -208,17 +218,34 @@ fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
             output_index,
             delta,
         }],
+        super::state::RawEvent::ToolCallStarted {
+            output_index,
+            item_id,
+            raw_name,
+            name,
+            namespace,
+            kind,
+            call_id,
+            extra_content,
+            item,
+        } => vec![TranslationEvent::ToolCallStarted {
+            output_index,
+            item_id,
+            raw_name,
+            name,
+            namespace,
+            kind,
+            call_id,
+            extra_content,
+            item,
+        }],
         super::state::RawEvent::ToolCallArgumentsDelta {
-            custom,
+            kind,
             item_id,
             output_index,
             delta,
         } => vec![TranslationEvent::ToolCallArgumentsDelta {
-            kind: if custom {
-                ToolCallKind::Custom
-            } else {
-                ToolCallKind::Function
-            },
+            kind,
             item_id,
             output_index,
             delta,
@@ -236,11 +263,11 @@ fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
         super::state::RawEvent::Failed { response, error } => {
             vec![TranslationEvent::ResponseFailed { response, error }]
         }
-        super::state::RawEvent::Json { name, data } => event_from_json(name, data),
+        super::state::RawEvent::Json { name, data } => event_from_json(name, &data),
     }
 }
 
-fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
+fn event_from_json(name: &'static str, data: &Value) -> Vec<TranslationEvent> {
     match name {
         "response.output_item.added" => {
             let Some(item) = data.get("item").cloned() else {
@@ -267,9 +294,6 @@ fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
                     item_id,
                     item,
                 }],
-                Some("function_call" | "custom_tool_call" | "tool_search_call") => {
-                    vec![tool_started_event(output_index, item)]
-                }
                 _ => Vec::new(),
             }
         }
@@ -280,7 +304,7 @@ fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                output_index: output_index(&data),
+                output_index: output_index(data),
                 summary_index: data
                     .get("summary_index")
                     .and_then(Value::as_u64)
@@ -296,8 +320,8 @@ fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                output_index: output_index(&data),
-                content_index: content_index(&data),
+                output_index: output_index(data),
+                content_index: content_index(data),
                 part: data.get("part").cloned().unwrap_or(Value::Null),
             }]
         }
@@ -307,16 +331,16 @@ fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
             };
             match item.get("type").and_then(Value::as_str) {
                 Some("reasoning") => vec![TranslationEvent::ReasoningCompleted {
-                    output_index: output_index(&data),
+                    output_index: output_index(data),
                     item,
                 }],
                 Some("message") => vec![TranslationEvent::MessageCompleted {
-                    output_index: output_index(&data),
+                    output_index: output_index(data),
                     item,
                 }],
                 Some("function_call" | "custom_tool_call" | "tool_search_call") => {
                     vec![TranslationEvent::ToolCallCompleted {
-                        output_index: output_index(&data),
+                        output_index: output_index(data),
                         item,
                     }]
                 }
@@ -324,44 +348,6 @@ fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
             }
         }
         _ => Vec::new(),
-    }
-}
-
-fn tool_started_event(output_index: usize, item: Value) -> TranslationEvent {
-    let kind = match item.get("type").and_then(Value::as_str) {
-        Some("custom_tool_call") => ToolCallKind::Custom,
-        Some("tool_search_call") => ToolCallKind::ToolSearch,
-        _ => ToolCallKind::Function,
-    };
-    TranslationEvent::ToolCallStarted {
-        output_index,
-        item_id: item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        raw_name: item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name: item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        namespace: item
-            .get("namespace")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        kind,
-        call_id: item
-            .get("call_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        extra_content: item.get("extra_content").cloned(),
-        item,
     }
 }
 

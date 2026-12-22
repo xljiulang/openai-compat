@@ -102,6 +102,7 @@ fn render_events(events: Vec<TranslationEvent>) -> Vec<Bytes> {
     rendered
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
     match event {
         TranslationEvent::ResponseStarted { response } => vec![
@@ -115,6 +116,12 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
             ),
         ],
         TranslationEvent::ReasoningStarted {
+            output_index, item, ..
+        }
+        | TranslationEvent::MessageStarted {
+            output_index, item, ..
+        }
+        | TranslationEvent::ToolCallStarted {
             output_index, item, ..
         } => vec![sse_event(
             "response.output_item.added",
@@ -183,16 +190,6 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
                 sse_output_item_done(*output_index, item),
             ]
         }
-        TranslationEvent::MessageStarted {
-            output_index, item, ..
-        } => vec![sse_event(
-            "response.output_item.added",
-            json!({
-                "type": "response.output_item.added",
-                "output_index": output_index,
-                "item": item
-            }),
-        )],
         TranslationEvent::MessageContentStarted {
             item_id,
             output_index,
@@ -240,36 +237,32 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
         TranslationEvent::MessageCompleted { output_index, item } => {
             render_message_completed(*output_index, item)
         }
-        TranslationEvent::ToolCallStarted {
-            output_index, item, ..
-        } => vec![sse_event(
-            "response.output_item.added",
-            json!({
-                "type": "response.output_item.added",
-                "output_index": output_index,
-                "item": item
-            }),
-        )],
         TranslationEvent::ToolCallArgumentsDelta {
             kind,
             item_id,
             output_index,
             delta,
-        } => {
-            let name = match kind {
-                ToolCallKind::Custom => "response.custom_tool_call_input.delta",
-                _ => "response.function_call_arguments.delta",
-            };
-            vec![sse_event(
-                name,
+        } => match kind {
+            ToolCallKind::Custom => vec![sse_event(
+                "response.custom_tool_call_input.delta",
                 json!({
-                    "type": name,
+                    "type": "response.custom_tool_call_input.delta",
                     "item_id": item_id,
                     "output_index": output_index,
                     "delta": delta
                 }),
-            )]
-        }
+            )],
+            ToolCallKind::Function => vec![sse_event(
+                "response.function_call_arguments.delta",
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "delta": delta
+                }),
+            )],
+            ToolCallKind::ToolSearch => Vec::new(),
+        },
         TranslationEvent::ToolCallCompleted { output_index, item } => {
             render_tool_completed(*output_index, item)
         }
@@ -310,66 +303,63 @@ fn render_message_completed(output_index: usize, item: &Value) -> Vec<Bytes> {
     let Some(content) = content else {
         return vec![sse_output_item_done(output_index, item)];
     };
-    match content.get("type").and_then(Value::as_str) {
-        Some("refusal") => {
-            let refusal = content
-                .get("refusal")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            vec![
-                sse_event(
-                    "response.refusal.done",
-                    json!({
-                        "type": "response.refusal.done",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "refusal": refusal
-                    }),
-                ),
-                sse_event(
-                    "response.content_part.done",
-                    json!({
-                        "type": "response.content_part.done",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "part": content
-                    }),
-                ),
-                sse_output_item_done(output_index, item),
-            ]
-        }
-        _ => {
-            let text = content
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            vec![
-                sse_event(
-                    "response.output_text.done",
-                    json!({
-                        "type": "response.output_text.done",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "text": text,
-                        "annotations": []
-                    }),
-                ),
-                sse_event(
-                    "response.content_part.done",
-                    json!({
-                        "type": "response.content_part.done",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "content_index": 0,
-                        "part": content
-                    }),
-                ),
-                sse_output_item_done(output_index, item),
-            ]
-        }
+    if content.get("type").and_then(Value::as_str) == Some("refusal") {
+        let refusal = content
+            .get("refusal")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        vec![
+            sse_event(
+                "response.refusal.done",
+                json!({
+                    "type": "response.refusal.done",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "refusal": refusal
+                }),
+            ),
+            sse_event(
+                "response.content_part.done",
+                json!({
+                    "type": "response.content_part.done",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": content
+                }),
+            ),
+            sse_output_item_done(output_index, item),
+        ]
+    } else {
+        let text = content
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        vec![
+            sse_event(
+                "response.output_text.done",
+                json!({
+                    "type": "response.output_text.done",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "text": text,
+                    "annotations": []
+                }),
+            ),
+            sse_event(
+                "response.content_part.done",
+                json!({
+                    "type": "response.content_part.done",
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": content
+                }),
+            ),
+            sse_output_item_done(output_index, item),
+        ]
     }
 }
 
@@ -415,6 +405,9 @@ fn render_tool_completed(output_index: usize, item: &Value) -> Vec<Bytes> {
     }
 }
 
+// Callers construct JSON payloads inline; taking ownership avoids borrowing
+// temporary values at every render site.
+#[allow(clippy::needless_pass_by_value)]
 fn sse_event(name: &str, data: Value) -> Bytes {
     let mut event = Vec::with_capacity(96);
     write!(event, "event: {name}\ndata: ").expect("writing to Vec cannot fail");

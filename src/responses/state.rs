@@ -1,7 +1,7 @@
 use super::{
     custom_tool_input, json, normalize_arguments, normalize_chat_error,
     normalize_tool_search_arguments, usage_to_responses, InlineThinkSplitter, ResponseCleaner,
-    ToolShape, Value,
+    ToolCallKind, ToolShape, Value,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -47,6 +47,17 @@ pub(super) enum RawEvent {
         name: &'static str,
         data: Value,
     },
+    ToolCallStarted {
+        output_index: usize,
+        item_id: String,
+        raw_name: String,
+        name: String,
+        namespace: Option<String>,
+        kind: ToolCallKind,
+        call_id: String,
+        extra_content: Option<Value>,
+        item: Value,
+    },
     TextDelta {
         item_id: String,
         output_index: usize,
@@ -64,7 +75,7 @@ pub(super) enum RawEvent {
         delta: String,
     },
     ToolCallArgumentsDelta {
-        custom: bool,
+        kind: ToolCallKind,
         item_id: String,
         output_index: usize,
         delta: String,
@@ -953,7 +964,7 @@ impl StateMachine {
                 let input = custom_tool_input(&call.arguments);
                 if !input.is_empty() {
                     events.push(RawEvent::ToolCallArgumentsDelta {
-                        custom: true,
+                        kind: ToolCallKind::Custom,
                         item_id: call.item_id.clone(),
                         output_index: call.output_index,
                         delta: input.clone(),
@@ -1000,14 +1011,14 @@ impl StateMachine {
                 };
                 if call.emitted_arguments_len == 0 && call.arguments.trim().is_empty() {
                     events.push(RawEvent::ToolCallArgumentsDelta {
-                        custom: false,
+                        kind: ToolCallKind::Function,
                         item_id: call.item_id.clone(),
                         output_index: call.output_index,
                         delta: "{}".to_string(),
                     });
                 } else if call.emitted_arguments_len < call.arguments.len() {
                     events.push(RawEvent::ToolCallArgumentsDelta {
-                        custom: false,
+                        kind: ToolCallKind::Function,
                         item_id: call.item_id.clone(),
                         output_index: call.output_index,
                         delta: call.arguments[call.emitted_arguments_len..].to_string(),
@@ -1148,6 +1159,13 @@ impl StateMachine {
         let (display_name, namespace) = self.shape.resolve(&raw_name);
         let custom = self.shape.is_custom(&display_name);
         let tool_search = self.shape.is_tool_search(&display_name);
+        let kind = if custom {
+            ToolCallKind::Custom
+        } else if tool_search {
+            ToolCallKind::ToolSearch
+        } else {
+            ToolCallKind::Function
+        };
         let output_index = self.next_index;
         self.next_index = self.next_index.saturating_add(1);
         let item_id = gen_id(if custom {
@@ -1196,26 +1214,29 @@ impl StateMachine {
                 "name": display_name,
                 "arguments": ""
             });
-            if let Some(namespace) = namespace {
+            if let Some(ref namespace) = namespace {
                 item["namespace"] = json!(namespace);
             }
-            if let Some(extra_content) = extra_content {
-                item["extra_content"] = extra_content;
+            if let Some(ref extra_content) = extra_content {
+                item["extra_content"] = extra_content.clone();
             }
             item
         };
 
-        let mut events = vec![sse_event(
-            "response.output_item.added",
-            json!({
-                "type": "response.output_item.added",
-                "output_index": output_index,
-                "item": item
-            }),
-        )];
+        let mut events = vec![RawEvent::ToolCallStarted {
+            output_index,
+            item_id: item_id.clone(),
+            raw_name,
+            name: display_name.clone(),
+            namespace: namespace.clone(),
+            kind,
+            call_id: call_id.clone(),
+            extra_content: extra_content.clone(),
+            item,
+        }];
         if !custom && !arguments.trim().is_empty() {
             events.push(RawEvent::ToolCallArgumentsDelta {
-                custom: false,
+                kind,
                 item_id: item_id.clone(),
                 output_index,
                 delta: arguments,
@@ -1287,11 +1308,18 @@ impl StateMachine {
             state.extra_content = Some(extra.clone());
         }
         state.arguments.push_str(arguments);
-        let existing = was_added.then(|| (state.item_id.clone(), state.output_index, state.custom));
+        let kind = if state.custom {
+            ToolCallKind::Custom
+        } else if state.tool_search {
+            ToolCallKind::ToolSearch
+        } else {
+            ToolCallKind::Function
+        };
+        let existing = was_added.then(|| (state.item_id.clone(), state.output_index, kind));
 
         events.extend(self.flush_ready_calls());
-        if let Some((item_id, output_index, custom)) = existing {
-            if custom {
+        if let Some((item_id, output_index, kind)) = existing {
+            if kind == ToolCallKind::Custom {
                 return events;
             }
             let state = self
@@ -1301,7 +1329,7 @@ impl StateMachine {
             let pending = &state.arguments[state.emitted_arguments_len..];
             if !pending.is_empty() {
                 events.push(RawEvent::ToolCallArgumentsDelta {
-                    custom: false,
+                    kind,
                     item_id,
                     output_index,
                     delta: pending.to_string(),
