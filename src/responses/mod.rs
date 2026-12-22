@@ -15,6 +15,7 @@ mod media;
 mod normalize;
 mod request;
 mod response;
+mod state;
 mod stream;
 mod tools;
 
@@ -38,7 +39,7 @@ pub use stream::reasoning_text;
 use inline_think::InlineThinkSplitter;
 use media::{extract_tool_output_media, flush_tool_media, image_url_part};
 use response::custom_tool_input;
-use stream::{gen_id, unix_now};
+use state::{gen_id, unix_now};
 use tools::{
     collect_declared_tools, declared_tool_names, flat_namespace_name, normalize_arguments,
     normalize_tool_search_arguments, translate_tool_choice, translate_tools, DeclaredTools,

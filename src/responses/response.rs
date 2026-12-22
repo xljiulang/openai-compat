@@ -44,7 +44,19 @@ pub fn chat_to_responses_with_cleaner(
     shape: &ToolShape,
     cleaner: Option<ResponseCleaner>,
 ) -> Result<Value, CompatError> {
-    let events = super::normalize::chat_to_events(chat, model, shape, cleaner)?;
+    let mut normalizer = super::normalize::ChatEventNormalizer::with_shape_and_cleaner(
+        format!(
+            "resp_{}",
+            chat.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("chatcmpl-local")
+                .trim_start_matches("chatcmpl-")
+        ),
+        model.to_string(),
+        shape.clone(),
+        cleaner,
+    );
+    let events = normalizer.push_completion(chat)?;
     let mut collector = ResponsesResponseCollector::new();
     for event in &events {
         collector.push(event);
@@ -117,17 +129,49 @@ impl ResponsesResponseCollector {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        self.response.ok_or_else(|| {
+        let mut response = self.response.ok_or_else(|| {
             CompatError::new(
                 crate::ErrorKind::IncompleteStream,
                 "incomplete_stream",
                 "upstream_error",
                 "translation events ended without a terminal response",
             )
-        })
+        })?;
+        merge_adjacent_message_items(&mut response);
+        Ok(response)
     }
 }
 
+fn merge_adjacent_message_items(response: &mut Value) {
+    let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut index = 0;
+    while index + 1 < output.len() {
+        let can_merge = output[index].get("type").and_then(Value::as_str) == Some("message")
+            && output[index + 1].get("type").and_then(Value::as_str) == Some("message")
+            && output[index].get("role").and_then(Value::as_str)
+                == output[index + 1].get("role").and_then(Value::as_str);
+        if !can_merge {
+            index += 1;
+            continue;
+        }
+        let next_content = output[index + 1]
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(content) = output[index]
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+        {
+            content.extend(next_content);
+        }
+        output.remove(index + 1);
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn chat_to_responses_with_cleaner_legacy(
     chat: &Value,
     model: &str,
@@ -283,12 +327,14 @@ pub(crate) fn chat_to_responses_with_cleaner_legacy(
     Ok(response)
 }
 
+#[allow(dead_code)]
 fn clean_text<'a>(cleaner: Option<&ResponseCleaner>, text: &'a str) -> Cow<'a, str> {
     cleaner.map_or(Cow::Borrowed(text), |cleaner| {
         Cow::Owned(cleaner.as_ref()(text))
     })
 }
 
+#[allow(dead_code)]
 fn push_output_text(parts: &mut Vec<Value>, text: &str) {
     if !text.is_empty() {
         parts.push(json!({
@@ -299,6 +345,7 @@ fn push_output_text(parts: &mut Vec<Value>, text: &str) {
     }
 }
 
+#[allow(dead_code)]
 fn split_leading_think_block(text: &str) -> (Option<String>, String) {
     super::inline_think::split_leading_think_block(text).map_or_else(
         || (None, text.to_string()),
@@ -306,6 +353,7 @@ fn split_leading_think_block(text: &str) -> (Option<String>, String) {
     )
 }
 
+#[allow(dead_code)]
 fn translate_legacy_function_call(function_call: &Value) -> Result<Option<Value>, CompatError> {
     let Some(name) = function_call
         .get("name")
@@ -350,6 +398,7 @@ fn translate_legacy_function_call(function_call: &Value) -> Result<Option<Value>
     })))
 }
 
+#[allow(dead_code)]
 pub(super) fn translate_tool_call(
     call: &Value,
     shape: &ToolShape,

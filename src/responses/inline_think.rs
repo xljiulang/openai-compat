@@ -70,6 +70,7 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())
 }
 
+#[allow(dead_code)]
 pub(super) fn split_leading_think_block(text: &str) -> Option<(String, String)> {
     let body = strip_leading_think_open_tag(text)?;
     let (close_start, close_tag) = find_think_close_tag(body)?;

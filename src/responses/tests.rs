@@ -2521,6 +2521,78 @@ fn normalizer_emits_one_failed_terminal_and_ignores_late_chunks() {
     assert!(normalizer.finish().is_empty());
 }
 
+#[test]
+fn push_completion_uses_the_same_event_contract_as_chunk_translation() {
+    let chat = json!({
+        "id": "chatcmpl-completion-events",
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "hello"
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_completion_events".into(),
+        "model".into(),
+        ToolShape::default(),
+    );
+    let events = normalizer.push_completion(&chat).unwrap();
+
+    assert!(matches!(
+        events.first(),
+        Some(TranslationEvent::ResponseStarted { .. })
+    ));
+    assert!(events.iter().any(
+        |event| matches!(event, TranslationEvent::TextDelta { delta, .. } if delta == "hello")
+    ));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, TranslationEvent::ResponseCompleted { .. })));
+}
+
+#[test]
+fn sse_renderer_and_event_normalizer_share_the_same_terminal_response() {
+    let chunk = json!({
+        "id": "chatcmpl-parity",
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "total_tokens": 2
+        }
+    });
+    let mut normalizer =
+        ChatEventNormalizer::new("resp_parity".into(), "model".into(), ToolShape::default());
+    let mut events = normalizer.push(&chunk);
+    events.extend(normalizer.finish());
+
+    let mut stream = ResponsesStream::new("resp_parity".into(), "model".into());
+    let mut sse = stream.push(&chunk);
+    sse.extend(stream.finish());
+    let sse_text = sse
+        .iter()
+        .map(|event| String::from_utf8_lossy(event))
+        .collect::<String>();
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseCompleted { response }
+            if response["usage"]["total_tokens"] == 2
+    )));
+    assert!(sse_text.contains("event: response.output_text.delta"));
+    assert!(sse_text.contains("event: response.completed"));
+    assert!(sse_text.contains("\"total_tokens\":2"));
+}
+
 fn roles(messages: &[Value]) -> Vec<&str> {
     messages
         .iter()

@@ -34,6 +34,17 @@ pub enum TranslationEvent {
         /// Initial item snapshot.
         item: Value,
     },
+    /// Starts a reasoning summary content part.
+    ReasoningPartStarted {
+        /// Responses item id.
+        item_id: String,
+        /// Responses output index.
+        output_index: usize,
+        /// Summary part index.
+        summary_index: usize,
+        /// Initial content part snapshot.
+        part: Value,
+    },
     /// Adds a reasoning text delta.
     ReasoningDelta {
         /// Responses item id.
@@ -58,6 +69,17 @@ pub enum TranslationEvent {
         item_id: String,
         /// Initial item snapshot.
         item: Value,
+    },
+    /// Starts a message content part.
+    MessageContentStarted {
+        /// Responses item id.
+        item_id: String,
+        /// Responses output index.
+        output_index: usize,
+        /// Content part index.
+        content_index: usize,
+        /// Initial content part snapshot.
+        part: Value,
     },
     /// Adds visible assistant text.
     TextDelta {
@@ -109,6 +131,8 @@ pub enum TranslationEvent {
     },
     /// Adds raw tool arguments.
     ToolCallArgumentsDelta {
+        /// Tool call kind.
+        kind: ToolCallKind,
         /// Responses item id.
         item_id: String,
         /// Responses output index.
