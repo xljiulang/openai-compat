@@ -125,7 +125,11 @@ pub(super) fn feature_diagnostics_from_declared(
 
 fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
     let feature = if let Some(name) = detail.strip_prefix("input.item_degraded:") {
-        format!("hosted:{name}")
+        media_or_hosted_feature(name)
+    } else if let Some(name) = detail.strip_prefix("content.part_degraded:") {
+        media_or_hosted_feature(name)
+    } else if let Some(name) = detail.strip_prefix("content.part:") {
+        media_or_hosted_feature(name)
     } else if let Some(name) = detail.strip_prefix("tools.ignored:") {
         if is_hosted_name(name) {
             format!("hosted:{name}")
@@ -135,8 +139,6 @@ fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
     } else {
         detail
             .strip_prefix("request.field:")
-            .or_else(|| detail.strip_prefix("content.part_degraded:"))
-            .or_else(|| detail.strip_prefix("content.part:"))
             .or_else(|| detail.strip_prefix("input.item:"))
             .or_else(|| detail.strip_prefix("tools.ignored:"))
             .unwrap_or(detail)
@@ -156,6 +158,17 @@ fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
         },
         reason: detail.to_string(),
         blocking: false,
+    }
+}
+
+fn media_or_hosted_feature(name: &str) -> String {
+    match name {
+        "input_file_unsupported" => "media:file_input".to_string(),
+        "input_audio_unsupported" => "media:audio_input".to_string(),
+        "input_image_file_id" => "media:image_file_id".to_string(),
+        "input_image_url_unsupported" => "media:image_url".to_string(),
+        name if is_hosted_name(name) => format!("hosted:{name}"),
+        other => other.to_string(),
     }
 }
 
@@ -304,6 +317,10 @@ fn collect_input_items(request: &Value, details: &mut Vec<String>, options: Tran
                     } else {
                         details.push("input.item_degraded:input_image_unavailable".to_string());
                     }
+                } else if name == "input_image"
+                    && !options.media_capabilities().supports_image_url()
+                {
+                    details.push("input.item_degraded:input_image_url_unsupported".to_string());
                 } else if super::request::DEGRADED_INPUT_TYPES.contains(&name) {
                     details.push(format!("input.item_degraded:{name}"));
                 }
@@ -341,6 +358,9 @@ fn collect_content_parts(request: &Value, details: &mut Vec<String>, options: Tr
                     } else {
                         details.push("content.part_degraded:input_image_unavailable".to_string());
                     }
+                }
+                Some("input_image") if !options.media_capabilities().supports_image_url() => {
+                    details.push("content.part:input_image_url_unsupported".to_string());
                 }
                 Some(name) if HANDLED_CONTENT_PARTS.contains(&name) => {}
                 Some(name) => details.push(format!("content.part:{name}")),

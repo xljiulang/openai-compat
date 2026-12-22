@@ -2817,6 +2817,106 @@ fn hosted_item_order_and_canonical_json_are_stable() {
 }
 
 #[test]
+fn media_capabilities_have_expected_defaults_and_legacy_constructor() {
+    let default = MediaCapabilities::default();
+    assert!(default.supports_image_url());
+    assert!(!default.supports_file_input());
+    assert!(!default.supports_audio_input());
+
+    let options = TranslationOptions::new(true, true);
+    assert!(options.media_capabilities().supports_image_url());
+    assert!(options.supports_file_input());
+    assert!(options.supports_audio_input());
+}
+
+#[test]
+fn image_url_can_be_disabled_with_a_structured_diagnostic() {
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_image",
+                "image_url": "https://example.test/image.png"
+            }]
+        }]
+    });
+    let options = TranslationOptions::default()
+        .with_media_capabilities(MediaCapabilities::default().with_image_url(false));
+    let prepared = prepare_responses(&request, false, options).unwrap();
+    let content = prepared.chat()["messages"][0]["content"].as_str().unwrap();
+
+    assert!(content.contains("[image input omitted"));
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:image_url"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+            && !diagnostic.blocking
+    }));
+}
+
+#[test]
+fn image_file_id_is_never_forwarded_as_a_chat_url() {
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_image",
+                "file_id": "file_123"
+            }]
+        }]
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let content = prepared.chat()["messages"][0]["content"].as_str().unwrap();
+
+    assert!(content.contains("file_123"));
+    assert!(!content.contains("image_url"));
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:image_file_id"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+}
+
+#[test]
+fn file_and_audio_capabilities_control_forwarding_and_diagnostics() {
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_file", "filename": "a.txt", "file_data": "abc" },
+                { "type": "input_audio", "input_audio": { "data": "AAAA", "format": "wav" } }
+            ]
+        }]
+    });
+    let supported = TranslationOptions::new(true, true);
+    let prepared = prepare_responses(&request, false, supported).unwrap();
+    let content = prepared.chat()["messages"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content[0]["type"], "file");
+    assert_eq!(content[1]["type"], "input_audio");
+
+    let unsupported = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let text = unsupported.chat()["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("file attachment omitted"));
+    assert!(text.contains("audio attachment omitted"));
+    assert!(unsupported.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:file_input"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+    assert!(unsupported.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:audio_input"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+}
+
+#[test]
 fn sse_renderer_uses_structured_failure_fields() {
     let mut stream = ResponsesStream::new("resp_failure_sse".into(), "model".into());
     let events = stream.fail("upstream_code", "upstream message");

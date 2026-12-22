@@ -195,6 +195,10 @@ let terminal = normalizer.finish();
   `local_shell_call` 等 hosted item 会按原始顺序写入
   `[openai_compat hosted_item ...]` 上下文块；hosted output 通过 `call_id`
   关联但不会重排，也不会生成 Chat `tool_calls`。
+- `TranslationOptions` 可通过 `MediaCapabilities` 声明上游媒体能力。默认支持
+  `image_url`，不支持 file/audio；`file_id` 没有 resolver 时始终生成稳定
+  placeholder，不会伪造 URL 或 Chat file 字段。媒体降级会出现在
+  `PreparedResponses::diagnostics()` 中。
 
 ## 不做什么
 

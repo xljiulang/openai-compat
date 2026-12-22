@@ -50,15 +50,70 @@ pub(super) const DEGRADED_INPUT_TYPES: [&str; 7] = [
 ];
 
 /// Declares which media inputs the target model accepts.
-///
-/// Translations still work when everything is unsupported; the only difference
-/// is that file and audio parts are reported as degraded instead of forwarded.
-#[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct TranslationOptions {
+pub struct MediaCapabilities {
+    supports_image_url: bool,
     supports_file_input: bool,
     supports_audio_input: bool,
+}
+
+impl Default for MediaCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_image_url: true,
+            supports_file_input: false,
+            supports_audio_input: false,
+        }
+    }
+}
+
+impl MediaCapabilities {
+    /// Controls whether image URLs are forwarded.
+    #[must_use]
+    pub fn with_image_url(mut self, enabled: bool) -> Self {
+        self.supports_image_url = enabled;
+        self
+    }
+
+    /// Controls whether file inputs are forwarded.
+    #[must_use]
+    pub fn with_file_input(mut self, enabled: bool) -> Self {
+        self.supports_file_input = enabled;
+        self
+    }
+
+    /// Controls whether audio inputs are forwarded.
+    #[must_use]
+    pub fn with_audio_input(mut self, enabled: bool) -> Self {
+        self.supports_audio_input = enabled;
+        self
+    }
+
+    /// Returns whether image URLs are forwarded.
+    #[must_use]
+    pub fn supports_image_url(self) -> bool {
+        self.supports_image_url
+    }
+
+    /// Returns whether file inputs are forwarded.
+    #[must_use]
+    pub fn supports_file_input(self) -> bool {
+        self.supports_file_input
+    }
+
+    /// Returns whether audio inputs are forwarded.
+    #[must_use]
+    pub fn supports_audio_input(self) -> bool {
+        self.supports_audio_input
+    }
+}
+
+/// Translation options for Responses-to-Chat conversion.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct TranslationOptions {
+    media_capabilities: MediaCapabilities,
     inject_stream_options: bool,
     normalize_system_messages: bool,
 }
@@ -66,8 +121,7 @@ pub struct TranslationOptions {
 impl Default for TranslationOptions {
     fn default() -> Self {
         Self {
-            supports_file_input: false,
-            supports_audio_input: false,
+            media_capabilities: MediaCapabilities::default(),
             inject_stream_options: true,
             normalize_system_messages: true,
         }
@@ -79,8 +133,9 @@ impl TranslationOptions {
     #[must_use]
     pub fn new(supports_file_input: bool, supports_audio_input: bool) -> Self {
         Self {
-            supports_file_input,
-            supports_audio_input,
+            media_capabilities: MediaCapabilities::default()
+                .with_file_input(supports_file_input)
+                .with_audio_input(supports_audio_input),
             inject_stream_options: true,
             normalize_system_messages: true,
         }
@@ -89,13 +144,26 @@ impl TranslationOptions {
     /// Returns whether file inputs are forwarded to the target model.
     #[must_use]
     pub fn supports_file_input(self) -> bool {
-        self.supports_file_input
+        self.media_capabilities.supports_file_input()
     }
 
     /// Returns whether audio inputs are forwarded to the target model.
     #[must_use]
     pub fn supports_audio_input(self) -> bool {
-        self.supports_audio_input
+        self.media_capabilities.supports_audio_input()
+    }
+
+    /// Replaces the media capability declaration.
+    #[must_use]
+    pub fn with_media_capabilities(mut self, capabilities: MediaCapabilities) -> Self {
+        self.media_capabilities = capabilities;
+        self
+    }
+
+    /// Returns the media capability declaration.
+    #[must_use]
+    pub fn media_capabilities(self) -> MediaCapabilities {
+        self.media_capabilities
     }
 
     /// Controls whether streaming requests synthesize `stream_options.include_usage`.
@@ -1490,7 +1558,11 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
             .and_then(Value::as_str)
             .map(|text| json!({ "type": "text", "text": text })),
         Some("input_image") => {
-            if let Some(mut image) = part.get("image_url").and_then(image_url_part) {
+            if let Some(mut image) = part
+                .get("image_url")
+                .and_then(image_url_part)
+                .filter(|_| options.media_capabilities().supports_image_url())
+            {
                 if image.pointer("/image_url/detail").is_none() {
                     if let Some(detail) = part
                         .get("detail")
@@ -1501,6 +1573,13 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
                     }
                 }
                 Some(image)
+            } else if part.get("image_url").is_some()
+                && !options.media_capabilities().supports_image_url()
+            {
+                Some(json!({
+                    "type": "text",
+                    "text": "[image input omitted: upstream model does not support image URL input]"
+                }))
             } else if let Some(file_id) = part
                 .get("file_id")
                 .and_then(Value::as_str)
@@ -1508,12 +1587,12 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
             {
                 Some(json!({
                     "type": "text",
-                    "text": format!("[image attachment via file_id is not representable: {file_id}]")
+                    "text": format!("[image input file_id cannot be resolved: {file_id}]")
                 }))
             } else {
                 Some(json!({
                     "type": "text",
-                    "text": "[image attachment unavailable]"
+                    "text": "[image input unavailable]"
                 }))
             }
         }
@@ -1522,7 +1601,7 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
                 .get("filename")
                 .and_then(Value::as_str)
                 .unwrap_or("attachment");
-            if !options.supports_file_input {
+            if !options.supports_file_input() {
                 return Some(json!({
                     "type": "text",
                     "text": format!("[file attachment omitted: {filename}; upstream model does not support file input]")
@@ -1550,7 +1629,7 @@ pub(super) fn chat_content_part(part: &Value, options: TranslationOptions) -> Op
                     "text": "[audio attachment unavailable]"
                 }));
             };
-            if !options.supports_audio_input {
+            if !options.supports_audio_input() {
                 return Some(json!({
                     "type": "text",
                     "text": "[audio attachment omitted; upstream model does not support audio input]"

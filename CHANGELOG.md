@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return `unsupported_feature` with the field name in `param`.
 - Hosted tool items are preserved as typed canonical-JSON context blocks
   instead of being converted into executable Chat tool calls.
+- Added `MediaCapabilities` for structured image URL, file and audio input
+  capability declarations; unresolved `file_id` media now degrades explicitly.
 
 ## [0.4.0] - 2026-12-22
 

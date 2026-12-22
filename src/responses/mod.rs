@@ -27,7 +27,7 @@ pub use events::{ToolCallKind, TranslationEvent};
 pub use normalize::{chat_to_events, ChatEventNormalizer};
 pub use request::{
     prepare_responses, responses_to_chat, responses_to_chat_with_options,
-    unsupported_feature_names, PreparedResponses, TranslationOptions,
+    unsupported_feature_names, MediaCapabilities, PreparedResponses, TranslationOptions,
 };
 pub use response::{
     chat_to_responses, chat_to_responses_with_cleaner, usage_to_responses, ResponseCleaner,
