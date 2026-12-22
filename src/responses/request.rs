@@ -1,7 +1,7 @@
 use super::{
     collect_declared_tools, declared_tool_names, extract_tool_output_media, flat_namespace_name,
     flush_tool_media, image_url_part, json, translate_tool_choice, translate_tools, DeclaredTools,
-    HashSet, ToolShape, Value, MISSING_TOOL_OUTPUT,
+    FeatureDiagnostic, HashSet, ToolShape, Value, MISSING_TOOL_OUTPUT,
 };
 use crate::CompatError;
 use std::collections::HashMap;
@@ -136,6 +136,7 @@ pub struct PreparedResponses {
     shape: ToolShape,
     ignored: Vec<String>,
     unsupported: Vec<&'static str>,
+    diagnostics: Vec<FeatureDiagnostic>,
 }
 
 impl PreparedResponses {
@@ -167,6 +168,12 @@ impl PreparedResponses {
     #[must_use]
     pub fn unsupported(&self) -> &[&'static str] {
         &self.unsupported
+    }
+
+    /// Returns structured decisions for lifecycle and untranslated features.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[FeatureDiagnostic] {
+        &self.diagnostics
     }
 }
 
@@ -340,6 +347,10 @@ pub fn prepare_responses(
     let declared = collect_declared_tools(request);
     validate_declared_tools(&declared)?;
     let shape = ToolShape::from_declared(&declared.tools);
+    let diagnostics = crate::responses::diagnostics::feature_diagnostics_from_declared(
+        request, options, &declared,
+    );
+    validate_blocking_diagnostics(&diagnostics)?;
     let chat = responses_to_chat_from_declared(request, want_stream, options, &declared, &shape)?;
     let ignored = crate::responses::diagnostics::ignored_feature_details_from_declared(
         request, options, &declared,
@@ -350,7 +361,21 @@ pub fn prepare_responses(
         shape,
         ignored,
         unsupported,
+        diagnostics,
     })
+}
+
+fn validate_blocking_diagnostics(diagnostics: &[FeatureDiagnostic]) -> Result<(), CompatError> {
+    let Some(diagnostic) = diagnostics.iter().find(|diagnostic| diagnostic.blocking) else {
+        return Ok(());
+    };
+    Err(CompatError::new(
+        crate::ErrorKind::InvalidInput,
+        "unsupported_feature",
+        "invalid_request_error",
+        diagnostic.reason.clone(),
+    )
+    .with_param(diagnostic.feature.clone()))
 }
 
 fn validate_declared_tools(declared: &DeclaredTools) -> Result<(), CompatError> {

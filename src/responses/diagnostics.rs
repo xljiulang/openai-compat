@@ -8,6 +8,34 @@
 use super::request::{is_compaction_turn, is_handled_input_type, text_format_kind};
 use super::{collect_declared_tools, DeclaredTools, TranslationOptions, Value};
 
+/// How a Responses feature was handled by the Chat translation layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeatureDisposition {
+    /// The feature was forwarded to the Chat request.
+    Forwarded,
+    /// The feature was accepted but intentionally omitted.
+    Ignored,
+    /// The feature was accepted with reduced semantics.
+    Degraded,
+    /// The feature prevents a safe translation.
+    Rejected,
+}
+
+/// Structured explanation for a Responses feature decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FeatureDiagnostic {
+    /// Stable feature or field name.
+    pub feature: String,
+    /// Translation decision.
+    pub disposition: FeatureDisposition,
+    /// Human-readable explanation.
+    pub reason: String,
+    /// Whether the feature blocks request translation.
+    pub blocking: bool,
+}
+
 /// Content part types `message_content` carries into the Chat message.
 const HANDLED_CONTENT_PARTS: [&str; 6] = [
     "input_text",
@@ -44,6 +72,127 @@ pub fn ignored_feature_details_with_options(
 ) -> Vec<String> {
     let declared = collect_declared_tools(request);
     ignored_feature_details_from_declared(request, options, &declared)
+}
+
+/// Lists structured decisions for lifecycle and untranslated Responses
+/// features.
+#[must_use]
+pub fn feature_diagnostics(request: &Value) -> Vec<FeatureDiagnostic> {
+    feature_diagnostics_with_options(request, TranslationOptions::default())
+}
+
+/// Lists structured feature decisions while honoring media capabilities.
+#[must_use]
+pub fn feature_diagnostics_with_options(
+    request: &Value,
+    options: TranslationOptions,
+) -> Vec<FeatureDiagnostic> {
+    let declared = collect_declared_tools(request);
+    feature_diagnostics_from_declared(request, options, &declared)
+}
+
+pub(super) fn feature_diagnostics_from_declared(
+    request: &Value,
+    options: TranslationOptions,
+    declared: &DeclaredTools,
+) -> Vec<FeatureDiagnostic> {
+    let mut diagnostics = ignored_feature_details_from_declared(request, options, declared)
+        .into_iter()
+        .map(|detail| diagnostic_from_detail(&detail))
+        .collect::<Vec<_>>();
+
+    for (feature, disposition, reason, blocking) in lifecycle_diagnostics(request) {
+        diagnostics.retain(|diagnostic| diagnostic.feature != feature);
+        diagnostics.push(FeatureDiagnostic {
+            feature,
+            disposition,
+            reason,
+            blocking,
+        });
+    }
+    diagnostics.sort_by(|left, right| left.feature.cmp(&right.feature));
+    diagnostics.dedup_by(|left, right| {
+        left.feature == right.feature
+            && left.disposition == right.disposition
+            && left.reason == right.reason
+            && left.blocking == right.blocking
+    });
+    diagnostics
+}
+
+fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
+    let feature = detail
+        .strip_prefix("request.field:")
+        .or_else(|| detail.strip_prefix("input.item_degraded:"))
+        .or_else(|| detail.strip_prefix("content.part_degraded:"))
+        .or_else(|| detail.strip_prefix("content.part:"))
+        .or_else(|| detail.strip_prefix("input.item:"))
+        .or_else(|| detail.strip_prefix("tools.ignored:"))
+        .unwrap_or(detail)
+        .to_string();
+    let degraded = detail.contains("_degraded")
+        || detail.starts_with("content.part:")
+        || detail == "request.field:conversation"
+        || detail == "request.field:truncation"
+        || detail == "request.field:prompt";
+    FeatureDiagnostic {
+        feature,
+        disposition: if degraded {
+            FeatureDisposition::Degraded
+        } else {
+            FeatureDisposition::Ignored
+        },
+        reason: detail.to_string(),
+        blocking: false,
+    }
+}
+
+fn lifecycle_diagnostics(request: &Value) -> Vec<(String, FeatureDisposition, String, bool)> {
+    let mut diagnostics = Vec::new();
+    if request
+        .get("background")
+        .is_some_and(|value| value.as_bool() == Some(true))
+    {
+        diagnostics.push((
+            "background".to_string(),
+            FeatureDisposition::Rejected,
+            "background execution is not available on a Chat upstream".to_string(),
+            true,
+        ));
+    } else if request
+        .get("background")
+        .is_some_and(|value| !value.is_null())
+    {
+        diagnostics.push((
+            "background".to_string(),
+            FeatureDisposition::Ignored,
+            "background=false has no effect on a Chat upstream".to_string(),
+            false,
+        ));
+    }
+    if request
+        .get("previous_response_id")
+        .is_some_and(|value| !value.is_null())
+    {
+        diagnostics.push((
+            "previous_response_id".to_string(),
+            FeatureDisposition::Rejected,
+            "Responses history is not stored by the stateless Chat adapter".to_string(),
+            true,
+        ));
+    }
+    if request
+        .get("max_tool_calls")
+        .is_some_and(|value| !value.is_null())
+    {
+        diagnostics.push((
+            "max_tool_calls".to_string(),
+            FeatureDisposition::Rejected,
+            "Chat upstream cannot enforce max_tool_calls".to_string(),
+            true,
+        ));
+    }
+    diagnostics
 }
 
 pub(super) fn ignored_feature_details_from_declared(

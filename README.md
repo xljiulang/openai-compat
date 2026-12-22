@@ -183,10 +183,14 @@ let terminal = normalizer.finish();
 - 工具调用缺函数名会返回 `Upstream`；缺 `call_id` 时按顺序合成
   `call_<index>`。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
   `{"query": ...}`。
-- 已知但尚未翻译的顶层 Responses 字段会以 `request.field:<name>` 记入
-  ignored：`include`、`store`、`truncation`、`background`、`conversation`、
-  `safety_identifier`、`max_tool_calls`、`prompt`；字段值为 `null` 时不报告。
-  `previous_response_id` 继续只出现在 `unsupported` 中。
+- `PreparedResponses::diagnostics()` 提供结构化的
+  `FeatureDiagnostic`（`Ignored`、`Degraded`、`Rejected` 等处置类型），
+  `ignored()` 与 `unsupported()` 仍保留兼容访问器。
+- `store`、`include`、`safety_identifier` 会被记录为 `Ignored`；
+  `conversation`、`truncation`、`prompt` 会被记录为 `Degraded`。
+  `background=true`、`previous_response_id` 和非空 `max_tool_calls` 无法由
+  无状态 Chat 上游安全表达，会返回 `unsupported_feature`，并将字段名放在
+  `param` 中。值为 `null` 的字段不产生诊断。
 
 ## 不做什么
 

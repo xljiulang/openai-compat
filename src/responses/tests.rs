@@ -2666,6 +2666,72 @@ fn collector_returns_the_original_structured_failure() {
 }
 
 #[test]
+fn prepared_responses_exposes_structured_lifecycle_diagnostics() {
+    let request = json!({
+        "model": "model",
+        "store": true,
+        "conversation": "conv_1",
+        "truncation": "auto",
+        "include": ["message.output_text.logprobs"],
+        "prompt": { "id": "prompt_1" },
+        "safety_identifier": "user-1"
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let diagnostics = prepared.diagnostics();
+
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.feature == "store"
+            && diagnostic.disposition == FeatureDisposition::Ignored
+            && !diagnostic.blocking
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.feature == "conversation"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.feature == "truncation" && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.feature == "prompt" && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+    assert!(prepared
+        .ignored()
+        .iter()
+        .any(|detail| detail == "request.field:conversation"));
+}
+
+#[test]
+fn blocking_lifecycle_features_return_structured_unsupported_errors() {
+    for (field, value) in [
+        ("background", json!(true)),
+        ("previous_response_id", json!("resp_old")),
+        ("max_tool_calls", json!(2)),
+    ] {
+        let request = json!({
+            "model": "model",
+            field: value
+        });
+        let error = prepare_responses(&request, false, TranslationOptions::default()).unwrap_err();
+        assert_eq!(error.code(), "unsupported_feature");
+        assert_eq!(error.error_type(), "invalid_request_error");
+        assert_eq!(error.param(), Some(field));
+    }
+}
+
+#[test]
+fn null_lifecycle_fields_do_not_create_diagnostics_or_rejections() {
+    let request = json!({
+        "model": "model",
+        "background": null,
+        "previous_response_id": null,
+        "max_tool_calls": null,
+        "conversation": null
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    assert!(prepared.diagnostics().is_empty());
+}
+
+#[test]
 fn sse_renderer_uses_structured_failure_fields() {
     let mut stream = ResponsesStream::new("resp_failure_sse".into(), "model".into());
     let events = stream.fail("upstream_code", "upstream message");

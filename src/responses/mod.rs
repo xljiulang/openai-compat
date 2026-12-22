@@ -19,7 +19,10 @@ mod state;
 mod stream;
 mod tools;
 
-pub use diagnostics::{ignored_feature_details, ignored_feature_details_with_options};
+pub use diagnostics::{
+    feature_diagnostics, feature_diagnostics_with_options, ignored_feature_details,
+    ignored_feature_details_with_options, FeatureDiagnostic, FeatureDisposition,
+};
 pub use events::{ToolCallKind, TranslationEvent};
 pub use normalize::{chat_to_events, ChatEventNormalizer};
 pub use request::{

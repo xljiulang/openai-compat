@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added structured `FeatureDiagnostic` / `FeatureDisposition` reporting for
+  Responses lifecycle fields.
+
+### Changed
+
+- `PreparedResponses::diagnostics()` now distinguishes ignored, degraded and
+  rejected lifecycle features while retaining the existing `ignored()` and
+  `unsupported()` accessors.
+- `background=true`, `previous_response_id` and non-null `max_tool_calls` now
+  return `unsupported_feature` with the field name in `param`.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
