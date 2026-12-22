@@ -65,7 +65,41 @@ impl ResponsesStream {
 }
 
 fn render_events(events: Vec<TranslationEvent>) -> Vec<Bytes> {
-    events.iter().flat_map(render_event).collect()
+    let mut rendered = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            TranslationEvent::ResponseCompleted { response } => {
+                rendered.push(sse_event(
+                    "response.completed",
+                    json!({ "type": "response.completed", "response": response }),
+                ));
+            }
+            TranslationEvent::ResponseIncomplete {
+                mut response,
+                reason,
+            } => {
+                response["status"] = Value::String("incomplete".to_string());
+                response["incomplete_details"] = json!({ "reason": reason });
+                rendered.push(sse_event(
+                    "response.incomplete",
+                    json!({ "type": "response.incomplete", "response": response }),
+                ));
+            }
+            TranslationEvent::ResponseFailed {
+                mut response,
+                error,
+            } => {
+                response["status"] = Value::String("failed".to_string());
+                response["error"] = error_json(&error);
+                rendered.push(sse_event(
+                    "response.failed",
+                    json!({ "type": "response.failed", "response": response }),
+                ));
+            }
+            other => rendered.extend(render_event(&other)),
+        }
+    }
+    rendered
 }
 
 fn render_event(event: &TranslationEvent) -> Vec<Bytes> {

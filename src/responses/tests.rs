@@ -2499,6 +2499,110 @@ fn normalizer_keeps_tool_identity_and_raw_argument_deltas() {
 }
 
 #[test]
+fn state_machine_keeps_hot_text_delta_in_typed_raw_event() {
+    let mut state = super::state::StateMachine::new(
+        "resp_typed_text".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        None,
+    );
+    let events = state.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" }
+        }]
+    }));
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        super::state::RawEvent::TextDelta {
+            delta,
+            ..
+        } if delta == "hello"
+    )));
+}
+
+#[test]
+fn state_machine_keeps_hot_tool_delta_in_typed_raw_event() {
+    let mut state = super::state::StateMachine::new(
+        "resp_typed_tool".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        None,
+    );
+    let events = state.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_typed",
+                    "function": {
+                        "name": "read",
+                        "arguments": "{\"path\":"
+                    }
+                }]
+            }
+        }]
+    }));
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        super::state::RawEvent::ToolCallArgumentsDelta {
+            delta,
+            ..
+        } if delta == "{\"path\":"
+    )));
+}
+
+#[test]
+fn state_machine_emits_one_metadata_event_for_response_start() {
+    let mut state = super::state::StateMachine::new(
+        "resp_single_start".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        None,
+    );
+    let events = state.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" }
+        }]
+    }));
+
+    let starts = events
+        .iter()
+        .filter(|event| matches!(event, super::state::RawEvent::ResponseStarted { .. }))
+        .count();
+    assert_eq!(starts, 1);
+}
+
+#[test]
+fn state_machine_keeps_terminal_response_in_typed_raw_event() {
+    let mut state = super::state::StateMachine::new(
+        "resp_typed_terminal".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+        None,
+    );
+    let events = state.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" },
+            "finish_reason": "stop"
+        }]
+    }));
+    let mut events = events;
+    events.extend(state.finish());
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        super::state::RawEvent::Completed { response }
+            if response["status"] == "completed"
+    )));
+}
+
+#[test]
 fn normalizer_emits_one_failed_terminal_and_ignores_late_chunks() {
     let mut normalizer = ChatEventNormalizer::new(
         "resp_failure_events".to_string(),

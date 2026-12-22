@@ -37,10 +37,49 @@ pub(super) struct CallTrack {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct RawEvent {
-    pub(super) name: &'static str,
-    pub(super) data: Value,
-    pub(super) error: Option<crate::CompatError>,
+// Hot deltas stay typed until normalization; low-frequency protocol snapshots
+// continue through the JSON path so the public event contract remains stable.
+pub(super) enum RawEvent {
+    ResponseStarted {
+        response: Value,
+    },
+    Json {
+        name: &'static str,
+        data: Value,
+    },
+    TextDelta {
+        item_id: String,
+        output_index: usize,
+        content_index: usize,
+        delta: String,
+    },
+    ReasoningDelta {
+        item_id: String,
+        output_index: usize,
+        delta: String,
+    },
+    RefusalDelta {
+        item_id: String,
+        output_index: usize,
+        delta: String,
+    },
+    ToolCallArgumentsDelta {
+        custom: bool,
+        item_id: String,
+        output_index: usize,
+        delta: String,
+    },
+    Completed {
+        response: Value,
+    },
+    Incomplete {
+        response: Value,
+        reason: String,
+    },
+    Failed {
+        response: Value,
+        error: crate::CompatError,
+    },
 }
 
 /// Stateful Chat chunk translator used by the public event normalizer.
@@ -382,53 +421,43 @@ impl StateMachine {
                 "output": self.output,
                 "error": null
             });
-            RawEvent {
-                name: "response.failed",
-                data: json!({
-                    "type": "response.failed",
-                    "response": response
-                }),
-                error: Some(failure),
+            RawEvent::Failed {
+                response,
+                error: failure,
             }
         } else if let Some(reason) = incomplete_reason {
-            sse_event(
-                "response.incomplete",
-                json!({
-                    "type": "response.incomplete",
-                    "response": {
-                        "id": self.response_id,
-                        "object": "response",
-                        "created_at": self.created_at,
-                        "status": "incomplete",
-                        "model": self.model,
-                        "service_tier": self.service_tier,
-                        "system_fingerprint": self.system_fingerprint,
-                        "output": self.output,
-                        "error": null,
-                        "incomplete_details": { "reason": reason },
-                        "usage": usage_to_responses(self.usage.as_ref())
-                    }
+            let reason = reason.to_string();
+            RawEvent::Incomplete {
+                response: json!({
+                    "id": self.response_id,
+                    "object": "response",
+                    "created_at": self.created_at,
+                    "status": "incomplete",
+                    "model": self.model,
+                    "service_tier": self.service_tier,
+                    "system_fingerprint": self.system_fingerprint,
+                    "output": self.output,
+                    "error": null,
+                    "incomplete_details": { "reason": reason.clone() },
+                    "usage": usage_to_responses(self.usage.as_ref())
                 }),
-            )
+                reason,
+            }
         } else {
-            sse_event(
-                "response.completed",
-                json!({
-                    "type": "response.completed",
-                    "response": {
-                        "id": self.response_id,
-                        "object": "response",
-                        "created_at": self.created_at,
-                        "status": "completed",
-                        "model": self.model,
-                        "service_tier": self.service_tier,
-                        "system_fingerprint": self.system_fingerprint,
-                        "output": self.output,
-                        "error": null,
-                        "usage": usage_to_responses(self.usage.as_ref())
-                    }
+            RawEvent::Completed {
+                response: json!({
+                    "id": self.response_id,
+                    "object": "response",
+                    "created_at": self.created_at,
+                    "status": "completed",
+                    "model": self.model,
+                    "service_tier": self.service_tier,
+                    "system_fingerprint": self.system_fingerprint,
+                    "output": self.output,
+                    "error": null,
+                    "usage": usage_to_responses(self.usage.as_ref())
                 }),
-            )
+            }
         };
         events.push(terminal);
         events
@@ -486,16 +515,7 @@ impl StateMachine {
             "output": [],
             "error": null
         });
-        vec![
-            sse_event(
-                "response.created",
-                json!({ "type": "response.created", "response": response }),
-            ),
-            sse_event(
-                "response.in_progress",
-                json!({ "type": "response.in_progress", "response": response }),
-            ),
-        ]
+        vec![RawEvent::ResponseStarted { response }]
     }
 
     fn inline_content_delta(&mut self, delta: &str) -> Vec<RawEvent> {
@@ -609,16 +629,11 @@ impl StateMachine {
             .as_mut()
             .expect("reasoning_start must create a track");
         track.text.push_str(delta);
-        events.push(sse_event(
-            "response.reasoning_summary_text.delta",
-            json!({
-                "type": "response.reasoning_summary_text.delta",
-                "item_id": track.id,
-                "output_index": track.index,
-                "summary_index": 0,
-                "delta": delta
-            }),
-        ));
+        events.push(RawEvent::ReasoningDelta {
+            item_id: track.id.clone(),
+            output_index: track.index,
+            delta: delta.to_string(),
+        });
         events
     }
 
@@ -634,10 +649,26 @@ impl StateMachine {
                 return events;
             }
             let pending = std::mem::take(&mut self.reasoning_pending);
-            events.extend(self.reasoning_delta_unaccounted(&pending));
+            events.extend(self.reasoning_delta_owned(pending));
         } else {
             events.extend(self.reasoning_delta(delta));
         }
+        events
+    }
+
+    fn reasoning_delta_owned(&mut self, delta: String) -> Vec<RawEvent> {
+        let mut events = self.reasoning_start();
+        let track = self
+            .reasoning
+            .as_mut()
+            .expect("reasoning_start must create a track");
+        let event_delta = delta.clone();
+        track.text = delta;
+        events.push(RawEvent::ReasoningDelta {
+            item_id: track.id.clone(),
+            output_index: track.index,
+            delta: event_delta,
+        });
         events
     }
 
@@ -664,9 +695,56 @@ impl StateMachine {
                 return Vec::new();
             }
             let pending = std::mem::take(&mut self.text_pending);
-            return self.text_delta_unaccounted(&pending);
+            return self.text_delta_owned(pending);
         }
         self.text_delta_unaccounted(delta)
+    }
+
+    fn text_delta_owned(&mut self, delta: String) -> Vec<RawEvent> {
+        let mut events = Vec::new();
+        if self.text.is_none() {
+            let index = self.next_index;
+            self.next_index += 1;
+            let id = gen_id("msg");
+            let event_delta = delta.clone();
+            self.text = Some(TextTrack {
+                id: id.clone(),
+                index,
+                text: delta,
+            });
+            events.push(sse_event(
+                "response.output_item.added",
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": {
+                        "id": id,
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": []
+                    }
+                }),
+            ));
+            events.push(sse_event(
+                "response.content_part.added",
+                json!({
+                    "type": "response.content_part.added",
+                    "item_id": id,
+                    "output_index": index,
+                    "content_index": 0,
+                    "part": { "type": "output_text", "text": "", "annotations": [] }
+                }),
+            ));
+            events.push(RawEvent::TextDelta {
+                item_id: id,
+                output_index: index,
+                content_index: 0,
+                delta: event_delta,
+            });
+            return events;
+        }
+        self.text_delta_unaccounted(&delta)
     }
 
     fn text_delta_unaccounted(&mut self, delta: &str) -> Vec<RawEvent> {
@@ -707,16 +785,12 @@ impl StateMachine {
         }
         let track = self.text.as_mut().unwrap();
         track.text.push_str(delta);
-        events.push(sse_event(
-            "response.output_text.delta",
-            json!({
-                "type": "response.output_text.delta",
-                "item_id": track.id,
-                "output_index": track.index,
-                "content_index": 0,
-                "delta": delta
-            }),
-        ));
+        events.push(RawEvent::TextDelta {
+            item_id: track.id.clone(),
+            output_index: track.index,
+            content_index: 0,
+            delta: delta.to_string(),
+        });
         events
     }
 
@@ -771,16 +845,11 @@ impl StateMachine {
             .as_mut()
             .expect("refusal_start must create a track");
         track.text.push_str(delta);
-        events.push(sse_event(
-            "response.refusal.delta",
-            json!({
-                "type": "response.refusal.delta",
-                "item_id": track.id,
-                "output_index": track.index,
-                "content_index": 0,
-                "delta": delta
-            }),
-        ));
+        events.push(RawEvent::RefusalDelta {
+            item_id: track.id.clone(),
+            output_index: track.index,
+            delta: delta.to_string(),
+        });
         events
     }
 
@@ -883,15 +952,12 @@ impl StateMachine {
             if call.custom {
                 let input = custom_tool_input(&call.arguments);
                 if !input.is_empty() {
-                    events.push(sse_event(
-                        "response.custom_tool_call_input.delta",
-                        json!({
-                            "type": "response.custom_tool_call_input.delta",
-                            "item_id": call.item_id,
-                            "output_index": call.output_index,
-                            "delta": input
-                        }),
-                    ));
+                    events.push(RawEvent::ToolCallArgumentsDelta {
+                        custom: true,
+                        item_id: call.item_id.clone(),
+                        output_index: call.output_index,
+                        delta: input.clone(),
+                    });
                 }
                 events.push(sse_event(
                     "response.custom_tool_call_input.done",
@@ -933,25 +999,19 @@ impl StateMachine {
                     call.arguments.clone()
                 };
                 if call.emitted_arguments_len == 0 && call.arguments.trim().is_empty() {
-                    events.push(sse_event(
-                        "response.function_call_arguments.delta",
-                        json!({
-                            "type": "response.function_call_arguments.delta",
-                            "item_id": call.item_id,
-                            "output_index": call.output_index,
-                            "delta": "{}"
-                        }),
-                    ));
+                    events.push(RawEvent::ToolCallArgumentsDelta {
+                        custom: false,
+                        item_id: call.item_id.clone(),
+                        output_index: call.output_index,
+                        delta: "{}".to_string(),
+                    });
                 } else if call.emitted_arguments_len < call.arguments.len() {
-                    events.push(sse_event(
-                        "response.function_call_arguments.delta",
-                        json!({
-                            "type": "response.function_call_arguments.delta",
-                            "item_id": call.item_id,
-                            "output_index": call.output_index,
-                            "delta": &call.arguments[call.emitted_arguments_len..]
-                        }),
-                    ));
+                    events.push(RawEvent::ToolCallArgumentsDelta {
+                        custom: false,
+                        item_id: call.item_id.clone(),
+                        output_index: call.output_index,
+                        delta: call.arguments[call.emitted_arguments_len..].to_string(),
+                    });
                 }
                 events.push(sse_event(
                     "response.function_call_arguments.done",
@@ -1154,15 +1214,12 @@ impl StateMachine {
             }),
         )];
         if !custom && !arguments.trim().is_empty() {
-            events.push(sse_event(
-                "response.function_call_arguments.delta",
-                json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "delta": arguments
-                }),
-            ));
+            events.push(RawEvent::ToolCallArgumentsDelta {
+                custom: false,
+                item_id: item_id.clone(),
+                output_index,
+                delta: arguments,
+            });
             state.emitted_arguments_len = state.arguments.len();
         }
         events
@@ -1230,27 +1287,25 @@ impl StateMachine {
             state.extra_content = Some(extra.clone());
         }
         state.arguments.push_str(arguments);
-        let item_id = state.item_id.clone();
-        let output_index = state.output_index;
-        let custom = state.custom;
+        let existing = was_added.then(|| (state.item_id.clone(), state.output_index, state.custom));
 
         events.extend(self.flush_ready_calls());
-        if was_added && !custom {
+        if let Some((item_id, output_index, custom)) = existing {
+            if custom {
+                return events;
+            }
             let state = self
                 .calls
                 .get_mut(&tool_index)
                 .expect("added tool call state must remain available");
             let pending = &state.arguments[state.emitted_arguments_len..];
             if !pending.is_empty() {
-                events.push(sse_event(
-                    "response.function_call_arguments.delta",
-                    json!({
-                        "type": "response.function_call_arguments.delta",
-                        "item_id": item_id,
-                        "output_index": output_index,
-                        "delta": pending
-                    }),
-                ));
+                events.push(RawEvent::ToolCallArgumentsDelta {
+                    custom: false,
+                    item_id,
+                    output_index,
+                    delta: pending.to_string(),
+                });
                 state.emitted_arguments_len = state.arguments.len();
             }
         }
@@ -1348,11 +1403,7 @@ fn reasoning_detail_text(detail: &Value) -> Option<String> {
 // state transitions directly to semantic events without an SSE byte roundtrip.
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn sse_event(name: &'static str, data: Value) -> RawEvent {
-    RawEvent {
-        name,
-        data,
-        error: None,
-    }
+    RawEvent::Json { name, data }
 }
 
 pub(super) fn sse_output_item_done(output_index: usize, item: &Value) -> RawEvent {

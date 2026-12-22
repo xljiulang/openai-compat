@@ -175,15 +175,73 @@ fn completion_to_chunk(chat: &Value) -> Result<Value, crate::CompatError> {
 }
 
 fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
-    let name = event.name;
-    let data = event.data;
-    let error = event.error;
+    match event {
+        super::state::RawEvent::ResponseStarted { response } => {
+            vec![TranslationEvent::ResponseStarted { response }]
+        }
+        super::state::RawEvent::TextDelta {
+            item_id,
+            output_index,
+            content_index,
+            delta,
+        } => vec![TranslationEvent::TextDelta {
+            item_id,
+            output_index,
+            content_index,
+            delta,
+        }],
+        super::state::RawEvent::ReasoningDelta {
+            item_id,
+            output_index,
+            delta,
+        } => vec![TranslationEvent::ReasoningDelta {
+            item_id,
+            output_index,
+            delta,
+        }],
+        super::state::RawEvent::RefusalDelta {
+            item_id,
+            output_index,
+            delta,
+        } => vec![TranslationEvent::RefusalDelta {
+            item_id,
+            output_index,
+            delta,
+        }],
+        super::state::RawEvent::ToolCallArgumentsDelta {
+            custom,
+            item_id,
+            output_index,
+            delta,
+        } => vec![TranslationEvent::ToolCallArgumentsDelta {
+            kind: if custom {
+                ToolCallKind::Custom
+            } else {
+                ToolCallKind::Function
+            },
+            item_id,
+            output_index,
+            delta,
+        }],
+        super::state::RawEvent::Completed { response } => {
+            let mut events = usage_event(&response);
+            events.push(TranslationEvent::ResponseCompleted { response });
+            events
+        }
+        super::state::RawEvent::Incomplete { response, reason } => {
+            let mut events = usage_event(&response);
+            events.push(TranslationEvent::ResponseIncomplete { response, reason });
+            events
+        }
+        super::state::RawEvent::Failed { response, error } => {
+            vec![TranslationEvent::ResponseFailed { response, error }]
+        }
+        super::state::RawEvent::Json { name, data } => event_from_json(name, data),
+    }
+}
+
+fn event_from_json(name: &'static str, data: Value) -> Vec<TranslationEvent> {
     match name {
-        "response.created" => data
-            .get("response")
-            .cloned()
-            .map(|response| vec![TranslationEvent::ResponseStarted { response }])
-            .unwrap_or_default(),
         "response.output_item.added" => {
             let Some(item) = data.get("item").cloned() else {
                 return Vec::new();
@@ -243,66 +301,6 @@ fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
                 part: data.get("part").cloned().unwrap_or(Value::Null),
             }]
         }
-        "response.reasoning_summary_text.delta" => vec![TranslationEvent::ReasoningDelta {
-            item_id: data
-                .get("item_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            output_index: output_index(&data),
-            delta: data
-                .get("delta")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        }],
-        "response.output_text.delta" => vec![TranslationEvent::TextDelta {
-            item_id: data
-                .get("item_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            output_index: output_index(&data),
-            content_index: content_index(&data),
-            delta: data
-                .get("delta")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        }],
-        "response.refusal.delta" => vec![TranslationEvent::RefusalDelta {
-            item_id: data
-                .get("item_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            output_index: output_index(&data),
-            delta: data
-                .get("delta")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        }],
-        "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-            vec![TranslationEvent::ToolCallArgumentsDelta {
-                kind: if name == "response.custom_tool_call_input.delta" {
-                    ToolCallKind::Custom
-                } else {
-                    ToolCallKind::Function
-                },
-                item_id: data
-                    .get("item_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                output_index: output_index(&data),
-                delta: data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            }]
-        }
         "response.output_item.done" => {
             let Some(item) = data.get("item").cloned() else {
                 return Vec::new();
@@ -324,41 +322,6 @@ fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
                 }
                 _ => Vec::new(),
             }
-        }
-        "response.completed" => {
-            let Some(response) = data.get("response").cloned() else {
-                return Vec::new();
-            };
-            let mut events = usage_event(&response);
-            events.push(TranslationEvent::ResponseCompleted { response });
-            events
-        }
-        "response.incomplete" => {
-            let Some(response) = data.get("response").cloned() else {
-                return Vec::new();
-            };
-            let reason = response
-                .pointer("/incomplete_details/reason")
-                .and_then(Value::as_str)
-                .unwrap_or("stream_incomplete")
-                .to_string();
-            let mut events = usage_event(&response);
-            events.push(TranslationEvent::ResponseIncomplete { response, reason });
-            events
-        }
-        "response.failed" => {
-            let Some(response) = data.get("response").cloned() else {
-                return Vec::new();
-            };
-            let error = error.unwrap_or_else(|| {
-                crate::CompatError::new(
-                    crate::ErrorKind::Upstream,
-                    "upstream_error",
-                    "upstream_error",
-                    "upstream Chat response failed",
-                )
-            });
-            vec![TranslationEvent::ResponseFailed { response, error }]
         }
         _ => Vec::new(),
     }
