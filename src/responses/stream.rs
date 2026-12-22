@@ -241,20 +241,29 @@ fn render_event(event: &TranslationEvent) -> Vec<Bytes> {
         }
         TranslationEvent::Usage { .. } => Vec::new(),
         TranslationEvent::ResponseCompleted { response } => {
-            let name = if response.get("status").and_then(Value::as_str) == Some("incomplete") {
-                "response.incomplete"
-            } else {
-                "response.completed"
-            };
             vec![sse_event(
-                name,
-                json!({ "type": name, "response": response }),
+                "response.completed",
+                json!({ "type": "response.completed", "response": response }),
             )]
         }
-        TranslationEvent::ResponseFailed { response } => vec![sse_event(
-            "response.failed",
-            json!({ "type": "response.failed", "response": response }),
-        )],
+        TranslationEvent::ResponseIncomplete { response, reason } => {
+            let mut response = response.clone();
+            response["status"] = Value::String("incomplete".to_string());
+            response["incomplete_details"] = json!({ "reason": reason });
+            vec![sse_event(
+                "response.incomplete",
+                json!({ "type": "response.incomplete", "response": response }),
+            )]
+        }
+        TranslationEvent::ResponseFailed { response, error } => {
+            let mut response = response.clone();
+            response["status"] = Value::String("failed".to_string());
+            response["error"] = error_json(error);
+            vec![sse_event(
+                "response.failed",
+                json!({ "type": "response.failed", "response": response }),
+            )]
+        }
     }
 }
 
@@ -392,3 +401,13 @@ fn sse_output_item_done(output_index: usize, item: &Value) -> Bytes {
 }
 
 pub use super::state::reasoning_text;
+
+fn error_json(error: &crate::CompatError) -> Value {
+    json!({
+        "type": error.error_type(),
+        "code": error.code(),
+        "message": error.message(),
+        "param": error.param(),
+        "retryable": error.retryable()
+    })
+}

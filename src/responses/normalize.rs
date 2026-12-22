@@ -37,7 +37,7 @@ impl ChatEventNormalizer {
         self.inner
             .push(chunk)
             .into_iter()
-            .flat_map(|event| event_from_payload(event.name, event.data))
+            .flat_map(event_from_raw)
             .collect()
     }
 
@@ -46,7 +46,7 @@ impl ChatEventNormalizer {
         self.inner
             .finish()
             .into_iter()
-            .flat_map(|event| event_from_payload(event.name, event.data))
+            .flat_map(event_from_raw)
             .collect()
     }
 
@@ -59,7 +59,7 @@ impl ChatEventNormalizer {
         self.inner
             .fail(code, message)
             .into_iter()
-            .flat_map(|event| event_from_payload(event.name, event.data))
+            .flat_map(event_from_raw)
             .collect()
     }
 
@@ -174,7 +174,10 @@ fn completion_to_chunk(chat: &Value) -> Result<Value, crate::CompatError> {
     Ok(Value::Object(chunk))
 }
 
-fn event_from_payload(name: &str, data: Value) -> Vec<TranslationEvent> {
+fn event_from_raw(event: super::state::RawEvent) -> Vec<TranslationEvent> {
+    let name = event.name;
+    let data = event.data;
+    let error = event.error;
     match name {
         "response.created" => data
             .get("response")
@@ -322,7 +325,7 @@ fn event_from_payload(name: &str, data: Value) -> Vec<TranslationEvent> {
                 _ => Vec::new(),
             }
         }
-        "response.completed" | "response.incomplete" => {
+        "response.completed" => {
             let Some(response) = data.get("response").cloned() else {
                 return Vec::new();
             };
@@ -330,11 +333,32 @@ fn event_from_payload(name: &str, data: Value) -> Vec<TranslationEvent> {
             events.push(TranslationEvent::ResponseCompleted { response });
             events
         }
+        "response.incomplete" => {
+            let Some(response) = data.get("response").cloned() else {
+                return Vec::new();
+            };
+            let reason = response
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("stream_incomplete")
+                .to_string();
+            let mut events = usage_event(&response);
+            events.push(TranslationEvent::ResponseIncomplete { response, reason });
+            events
+        }
         "response.failed" => {
             let Some(response) = data.get("response").cloned() else {
                 return Vec::new();
             };
-            vec![TranslationEvent::ResponseFailed { response }]
+            let error = error.unwrap_or_else(|| {
+                crate::CompatError::new(
+                    crate::ErrorKind::Upstream,
+                    "upstream_error",
+                    "upstream_error",
+                    "upstream Chat response failed",
+                )
+            });
+            vec![TranslationEvent::ResponseFailed { response, error }]
         }
         _ => Vec::new(),
     }

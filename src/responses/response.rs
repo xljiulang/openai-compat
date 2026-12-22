@@ -84,36 +84,14 @@ impl ResponsesResponseCollector {
             TranslationEvent::ResponseCompleted { response } => {
                 self.response = Some(response.clone());
             }
-            TranslationEvent::ResponseFailed { response } => {
-                let error = response
-                    .get("error")
-                    .and_then(Value::as_object)
-                    .map(|error| {
-                        CompatError::new(
-                            crate::ErrorKind::Upstream,
-                            error
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .unwrap_or("upstream_error"),
-                            error
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .unwrap_or("upstream_error"),
-                            error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("upstream Chat response failed"),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        CompatError::new(
-                            crate::ErrorKind::Upstream,
-                            "upstream_error",
-                            "upstream_error",
-                            "upstream Chat response failed",
-                        )
-                    });
-                self.failure = Some(error);
+            TranslationEvent::ResponseIncomplete { response, reason } => {
+                let mut response = response.clone();
+                response["status"] = Value::String("incomplete".to_string());
+                response["incomplete_details"] = json!({ "reason": reason });
+                self.response = Some(response);
+            }
+            TranslationEvent::ResponseFailed { error, .. } => {
+                self.failure = Some(error.clone());
             }
             _ => {}
         }

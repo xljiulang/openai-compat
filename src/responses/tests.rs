@@ -2593,6 +2593,93 @@ fn sse_renderer_and_event_normalizer_share_the_same_terminal_response() {
     assert!(sse_text.contains("\"total_tokens\":2"));
 }
 
+#[test]
+fn incomplete_terminal_is_a_distinct_event_with_a_reason() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_incomplete_event".into(),
+        "model".into(),
+        ToolShape::default(),
+    );
+    let events = {
+        let mut events = normalizer.push(&json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "partial" },
+                "finish_reason": null
+            }]
+        }));
+        events.extend(normalizer.finish());
+        events
+    };
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseIncomplete { reason, response }
+            if reason == "max_output_tokens" && response["status"] == "incomplete"
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, TranslationEvent::ResponseCompleted { .. })));
+}
+
+#[test]
+fn failed_terminal_carries_structured_compat_error() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_failed_event".into(),
+        "model".into(),
+        ToolShape::default(),
+    );
+    let events = normalizer.fail("bad_upstream", "bad params");
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseFailed { error, .. }
+            if error.code() == "bad_upstream"
+                && error.error_type() == "upstream_error"
+                && error.message() == "bad params"
+    )));
+}
+
+#[test]
+fn collector_returns_the_original_structured_failure() {
+    let error = crate::CompatError::new(
+        crate::ErrorKind::Upstream,
+        "upstream_code",
+        "upstream_type",
+        "upstream message",
+    )
+    .with_param("tools")
+    .with_retryable(true);
+    let mut collector = ResponsesResponseCollector::new();
+    collector.push(&TranslationEvent::ResponseFailed {
+        response: json!({
+            "id": "resp_failure",
+            "status": "failed",
+            "output": [],
+            "error": null
+        }),
+        error: error.clone(),
+    });
+
+    let actual = collector.finish().unwrap_err();
+    assert_eq!(actual, error);
+}
+
+#[test]
+fn sse_renderer_uses_structured_failure_fields() {
+    let mut stream = ResponsesStream::new("resp_failure_sse".into(), "model".into());
+    let events = stream.fail("upstream_code", "upstream message");
+    let body = events
+        .iter()
+        .map(|event| String::from_utf8_lossy(event))
+        .collect::<String>();
+
+    assert!(body.contains("event: response.failed"));
+    assert!(body.contains("\"code\":\"upstream_code\""));
+    assert!(body.contains("\"message\":\"upstream message\""));
+    assert!(body.contains("\"retryable\":false"));
+}
+
 fn roles(messages: &[Value]) -> Vec<&str> {
     messages
         .iter()

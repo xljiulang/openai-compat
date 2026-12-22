@@ -36,18 +36,11 @@ pub(super) struct CallTrack {
     added: bool,
 }
 
-#[derive(Clone)]
-struct Failure {
-    error_type: String,
-    code: String,
-    message: String,
-    param: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct RawEvent {
     pub(super) name: &'static str,
     pub(super) data: Value,
+    pub(super) error: Option<crate::CompatError>,
 }
 
 /// Stateful Chat chunk translator used by the public event normalizer.
@@ -73,11 +66,28 @@ pub(super) struct StateMachine {
     finish_reason: Option<String>,
     usage: Option<Value>,
     choice_index: Option<usize>,
-    failure: Option<Failure>,
+    failure: Option<crate::CompatError>,
     finished: bool,
     cleaner: Option<ResponseCleaner>,
     max_bytes: usize,
     bytes_received: usize,
+}
+
+fn upstream_error(code: impl Into<String>, message: impl Into<String>) -> crate::CompatError {
+    crate::CompatError::new(crate::ErrorKind::Upstream, code, "upstream_error", message)
+}
+
+fn compat_error_from_chat_info(info: super::ChatErrorInfo) -> crate::CompatError {
+    let mut error = crate::CompatError::new(
+        crate::ErrorKind::Upstream,
+        info.code.unwrap_or_else(|| "upstream_error".to_string()),
+        info.error_type,
+        info.message,
+    );
+    if let Some(param) = info.param {
+        error = error.with_param(param);
+    }
+    error
 }
 
 impl StateMachine {
@@ -173,12 +183,7 @@ impl StateMachine {
         let mut events = self.ensure_created();
         if let Some(error) = chunk.get("error").filter(|value| !value.is_null()) {
             let error = normalize_chat_error(Some(error));
-            self.failure = Some(Failure {
-                error_type: error.error_type,
-                code: error.code.unwrap_or_else(|| "upstream_error".to_string()),
-                message: error.message,
-                param: error.param,
-            });
+            self.failure = Some(compat_error_from_chat_info(error));
             events.extend(self.finish());
             return events;
         }
@@ -189,13 +194,10 @@ impl StateMachine {
             return events;
         };
         if choices.len() > 1 {
-            self.failure = Some(Failure {
-                error_type: "upstream_error".to_string(),
-                code: "multiple_choices_unsupported".to_string(),
-                message: "upstream returned multiple choices for a single Responses translation"
-                    .to_string(),
-                param: None,
-            });
+            self.failure = Some(upstream_error(
+                "multiple_choices_unsupported",
+                "upstream returned multiple choices for a single Responses translation",
+            ));
             events.extend(self.finish());
             return events;
         }
@@ -207,13 +209,10 @@ impl StateMachine {
                 .unwrap_or(0);
             if let Some(previous) = self.choice_index {
                 if previous != choice_index {
-                    self.failure = Some(Failure {
-                        error_type: "upstream_error".to_string(),
-                        code: "multiple_choices_unsupported".to_string(),
-                        message: "upstream changed choice index for a single Responses translation"
-                            .to_string(),
-                        param: None,
-                    });
+                    self.failure = Some(upstream_error(
+                        "multiple_choices_unsupported",
+                        "upstream changed choice index for a single Responses translation",
+                    ));
                     events.extend(self.finish());
                     return events;
                 }
@@ -338,12 +337,10 @@ impl StateMachine {
             && self.output.is_empty()
             && self.calls.is_empty()
         {
-            self.failure = Some(Failure {
-                error_type: "upstream_error".to_string(),
-                code: "incomplete_stream".to_string(),
-                message: "upstream stream ended without output or finish_reason".to_string(),
-                param: None,
-            });
+            self.failure = Some(upstream_error(
+                "incomplete_stream",
+                "upstream stream ended without output or finish_reason",
+            ));
         }
         let incomplete_reason = match self.finish_reason.as_deref() {
             Some("length") => Some("max_output_tokens"),
@@ -354,25 +351,17 @@ impl StateMachine {
         if self.failure.is_none() && incomplete_reason.is_none() {
             for call in self.calls.values() {
                 if call.display_name.is_empty() {
-                    self.failure = Some(Failure {
-                        error_type: "upstream_error".to_string(),
-                        code: "upstream_tool_call_dropped".to_string(),
-                        message: "upstream returned a tool call without a function name"
-                            .to_string(),
-                        param: None,
-                    });
+                    self.failure = Some(upstream_error(
+                        "upstream_tool_call_dropped",
+                        "upstream returned a tool call without a function name",
+                    ));
                     break;
                 }
                 if !call.custom && !call.tool_search && normalize_arguments(&call.arguments).1 {
-                    self.failure = Some(Failure {
-                        error_type: "upstream_error".to_string(),
-                        code: "malformed_tool_call_arguments".to_string(),
-                        message: format!(
-                            "tool call arguments for {} are invalid",
-                            call.display_name
-                        ),
-                        param: None,
-                    });
+                    self.failure = Some(upstream_error(
+                        "malformed_tool_call_arguments",
+                        format!("tool call arguments for {} are invalid", call.display_name),
+                    ));
                     break;
                 }
             }
@@ -382,29 +371,25 @@ impl StateMachine {
             events.extend(self.finish_calls(calls.into_values()));
         }
         let terminal = if let Some(failure) = self.failure.take() {
-            sse_event(
-                "response.failed",
-                json!({
+            let response = json!({
+                "id": self.response_id,
+                "object": "response",
+                "created_at": self.created_at,
+                "status": "failed",
+                "model": self.model,
+                "service_tier": self.service_tier,
+                "system_fingerprint": self.system_fingerprint,
+                "output": self.output,
+                "error": null
+            });
+            RawEvent {
+                name: "response.failed",
+                data: json!({
                     "type": "response.failed",
-                    "response": {
-                        "id": self.response_id,
-                        "object": "response",
-                        "created_at": self.created_at,
-                        "status": "failed",
-                        "model": self.model,
-                        "service_tier": self.service_tier,
-                        "system_fingerprint": self.system_fingerprint,
-                        "output": self.output,
-                        "error": {
-                            "type": failure.error_type,
-                            "code": failure.code,
-                            "message": failure.message,
-                            "param": failure.param,
-                            "retryable": false
-                        }
-                    }
+                    "response": response
                 }),
-            )
+                error: Some(failure),
+            }
         } else if let Some(reason) = incomplete_reason {
             sse_event(
                 "response.incomplete",
@@ -458,12 +443,7 @@ impl StateMachine {
         if self.finished {
             return Vec::new();
         }
-        self.failure = Some(Failure {
-            error_type: "upstream_error".to_string(),
-            code: code.into(),
-            message: message.into(),
-            param: None,
-        });
+        self.failure = Some(upstream_error(code, message));
         self.finish()
     }
 
@@ -482,12 +462,10 @@ impl StateMachine {
             return false;
         }
         if self.failure.is_none() {
-            self.failure = Some(Failure {
-                error_type: "upstream_error".to_string(),
-                code: "response_too_large".to_string(),
-                message: "translated upstream stream exceeds the configured limit".to_string(),
-                param: None,
-            });
+            self.failure = Some(upstream_error(
+                "response_too_large",
+                "translated upstream stream exceeds the configured limit",
+            ));
         }
         true
     }
@@ -1370,7 +1348,11 @@ fn reasoning_detail_text(detail: &Value) -> Option<String> {
 // state transitions directly to semantic events without an SSE byte roundtrip.
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn sse_event(name: &'static str, data: Value) -> RawEvent {
-    RawEvent { name, data }
+    RawEvent {
+        name,
+        data,
+        error: None,
+    }
 }
 
 pub(super) fn sse_output_item_done(output_index: usize, item: &Value) -> RawEvent {

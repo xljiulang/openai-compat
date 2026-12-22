@@ -1,3 +1,4 @@
+use crate::CompatError;
 use serde_json::Value;
 
 /// Kind of tool call represented by a translation event.
@@ -157,9 +158,18 @@ pub enum TranslationEvent {
         /// Final Responses-shaped response object.
         response: Value,
     },
+    /// Marks a response incomplete while preserving usable output.
+    ResponseIncomplete {
+        /// Final Responses-shaped response object.
+        response: Value,
+        /// Machine-readable incomplete reason.
+        reason: String,
+    },
     /// Fails a response.
     ResponseFailed {
         /// Final Responses-shaped failed response object.
         response: Value,
+        /// Structured compatibility error.
+        error: CompatError,
     },
 }
