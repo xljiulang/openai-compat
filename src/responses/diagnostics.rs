@@ -110,6 +110,9 @@ pub(super) fn feature_diagnostics_from_declared(
             blocking,
         });
     }
+    if let Some(diagnostic) = hosted_orphan_diagnostic(request) {
+        diagnostics.push(diagnostic);
+    }
     diagnostics.sort_by(|left, right| left.feature.cmp(&right.feature));
     diagnostics.dedup_by(|left, right| {
         left.feature == right.feature
@@ -121,15 +124,24 @@ pub(super) fn feature_diagnostics_from_declared(
 }
 
 fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
-    let feature = detail
-        .strip_prefix("request.field:")
-        .or_else(|| detail.strip_prefix("input.item_degraded:"))
-        .or_else(|| detail.strip_prefix("content.part_degraded:"))
-        .or_else(|| detail.strip_prefix("content.part:"))
-        .or_else(|| detail.strip_prefix("input.item:"))
-        .or_else(|| detail.strip_prefix("tools.ignored:"))
-        .unwrap_or(detail)
-        .to_string();
+    let feature = if let Some(name) = detail.strip_prefix("input.item_degraded:") {
+        format!("hosted:{name}")
+    } else if let Some(name) = detail.strip_prefix("tools.ignored:") {
+        if is_hosted_name(name) {
+            format!("hosted:{name}")
+        } else {
+            name.to_string()
+        }
+    } else {
+        detail
+            .strip_prefix("request.field:")
+            .or_else(|| detail.strip_prefix("content.part_degraded:"))
+            .or_else(|| detail.strip_prefix("content.part:"))
+            .or_else(|| detail.strip_prefix("input.item:"))
+            .or_else(|| detail.strip_prefix("tools.ignored:"))
+            .unwrap_or(detail)
+            .to_string()
+    };
     let degraded = detail.contains("_degraded")
         || detail.starts_with("content.part:")
         || detail == "request.field:conversation"
@@ -145,6 +157,51 @@ fn diagnostic_from_detail(detail: &str) -> FeatureDiagnostic {
         reason: detail.to_string(),
         blocking: false,
     }
+}
+
+fn is_hosted_name(name: &str) -> bool {
+    matches!(
+        name,
+        "web_search"
+            | "web_search_call"
+            | "computer_call"
+            | "computer_call_output"
+            | "mcp_call"
+            | "mcp_list_tools"
+            | "local_shell_call"
+            | "local_shell_call_output"
+    )
+}
+
+fn hosted_orphan_diagnostic(request: &Value) -> Option<FeatureDiagnostic> {
+    let items = request.get("input").and_then(Value::as_array)?;
+    let known_calls = items
+        .iter()
+        .filter_map(|item| {
+            let item_type = item.get("type").and_then(Value::as_str)?;
+            matches!(
+                item_type,
+                "web_search_call" | "computer_call" | "mcp_call" | "local_shell_call"
+            )
+            .then(|| item.get("call_id").and_then(Value::as_str))
+            .flatten()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let has_orphan = items.iter().any(|item| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("computer_call_output" | "local_shell_call_output")
+        ) && !item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|call_id| known_calls.contains(call_id))
+    });
+    has_orphan.then(|| FeatureDiagnostic {
+        feature: "hosted:orphan_output".to_string(),
+        disposition: FeatureDisposition::Degraded,
+        reason: "hosted tool output has no matching hosted call in history".to_string(),
+        blocking: false,
+    })
 }
 
 fn lifecycle_diagnostics(request: &Value) -> Vec<(String, FeatureDisposition, String, bool)> {

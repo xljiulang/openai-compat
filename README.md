@@ -191,6 +191,10 @@ let terminal = normalizer.finish();
   `background=true`、`previous_response_id` 和非空 `max_tool_calls` 无法由
   无状态 Chat 上游安全表达，会返回 `unsupported_feature`，并将字段名放在
   `param` 中。值为 `null` 的字段不产生诊断。
+- `web_search_call`、`computer_call`、`mcp_call`、`mcp_list_tools` 和
+  `local_shell_call` 等 hosted item 会按原始顺序写入
+  `[openai_compat hosted_item ...]` 上下文块；hosted output 通过 `call_id`
+  关联但不会重排，也不会生成 Chat `tool_calls`。
 
 ## 不做什么
 

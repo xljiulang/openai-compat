@@ -676,6 +676,22 @@ pub(super) fn is_handled_input_type(name: &str) -> bool {
     HANDLED_INPUT_TYPES.contains(&name)
 }
 
+fn hosted_item_context(item: &Value) -> String {
+    let item_type = item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let call_id = item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|call_id| !call_id.is_empty())
+        .map_or_else(String::new, |call_id| format!(" call_id={call_id}"));
+    format!(
+        "[openai_compat hosted_item type={item_type}{call_id}]\n{}\n[/openai_compat hosted_item]",
+        super::canonical::canonical_json_string(item)
+    )
+}
+
 // A single table-driven state machine over the Responses input item types. The
 // shared `pending`/`media`/`known_call_ids` bookkeeping is what keeps tool turns
 // correctly ordered, so it stays in one place rather than in per-type helpers.
@@ -711,10 +727,7 @@ pub(super) fn translate_input_items(
                 flush_tool_media(messages, &mut media);
                 messages.push(json!({
                     "role": "user",
-                    "content": format!(
-                        "[Responses item {name} cannot be represented as a Chat tool call; preserved as context]\n{}",
-                        item
-                    )
+                    "content": hosted_item_context(item)
                 }));
             }
             Some("message") => {

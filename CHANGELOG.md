@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unsupported()` accessors.
 - `background=true`, `previous_response_id` and non-null `max_tool_calls` now
   return `unsupported_feature` with the field name in `param`.
+- Hosted tool items are preserved as typed canonical-JSON context blocks
+  instead of being converted into executable Chat tool calls.
 
 ## [0.4.0] - 2026-12-22
 

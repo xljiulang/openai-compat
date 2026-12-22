@@ -2732,6 +2732,91 @@ fn null_lifecycle_fields_do_not_create_diagnostics_or_rejections() {
 }
 
 #[test]
+fn hosted_items_use_stable_context_blocks_without_chat_tool_calls() {
+    let request = json!({
+        "model": "model",
+        "input": [
+            {
+                "type": "web_search_call",
+                "call_id": "search_1",
+                "status": "completed",
+                "query": "rust async"
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "computer_1",
+                "output": { "screenshot": "data" }
+            }
+        ],
+        "tools": [{ "type": "web_search" }]
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let chat = prepared.chat();
+
+    assert!(chat.get("tools").is_none());
+    assert_eq!(chat["messages"][0]["role"], "user");
+    let text = chat["messages"][0]["content"].as_str().unwrap();
+    assert!(text.contains("[openai_compat hosted_item type=web_search_call call_id=search_1]"));
+    assert!(text.contains("\"call_id\":\"search_1\""));
+    assert!(text.contains("[/openai_compat hosted_item]"));
+    assert!(chat["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("computer_call_output"));
+}
+
+#[test]
+fn hosted_orphan_output_is_preserved_and_diagnosed() {
+    let request = json!({
+        "model": "model",
+        "input": [{
+            "type": "computer_call_output",
+            "call_id": "missing_call",
+            "output": { "result": "ok" }
+        }]
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let message = prepared.chat()["messages"][0]["content"].as_str().unwrap();
+
+    assert!(message.contains("type=computer_call_output"));
+    assert!(message.contains("\"call_id\":\"missing_call\""));
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "hosted:computer_call_output"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+            && !diagnostic.blocking
+    }));
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "hosted:orphan_output"
+            && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+}
+
+#[test]
+fn hosted_item_order_and_canonical_json_are_stable() {
+    let request = json!({
+        "model": "model",
+        "input": [
+            { "type": "local_shell_call", "z": 1, "a": 2 },
+            { "type": "mcp_list_tools", "call_id": "mcp_1", "tools": [] },
+            { "type": "computer_call", "call_id": "computer_1", "action": "click" }
+        ]
+    });
+    let prepared = prepare_responses(&request, false, TranslationOptions::default()).unwrap();
+    let messages = prepared.chat()["messages"].as_array().unwrap();
+    let text = messages
+        .iter()
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        text.find("type=local_shell_call").unwrap() < text.find("type=mcp_list_tools").unwrap()
+    );
+    assert!(text.find("type=mcp_list_tools").unwrap() < text.find("type=computer_call").unwrap());
+    assert!(text.contains("{\"a\":2,\"type\":\"local_shell_call\",\"z\":1}"));
+}
+
+#[test]
 fn sse_renderer_uses_structured_failure_fields() {
     let mut stream = ResponsesStream::new("resp_failure_sse".into(), "model".into());
     let events = stream.fail("upstream_code", "upstream message");
