@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The first non-empty Chat `finish_reason` is retained when later completion
+  chunks repeat or replace it.
+
 ## [0.4.1] - 2026-12-22
 
 ### Fixed

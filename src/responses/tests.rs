@@ -190,6 +190,554 @@ fn event_names(events: &[Bytes]) -> Vec<String> {
         .collect()
 }
 
+fn output_signature(response: &Value) -> Vec<String> {
+    response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| match item["type"].as_str() {
+            Some("reasoning") => format!(
+                "reasoning:{}",
+                item["summary"][0]["text"].as_str().unwrap_or_default()
+            ),
+            Some("message") => {
+                let content = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|part| {
+                        format!(
+                            "{}:{}",
+                            part["type"].as_str().unwrap_or_default(),
+                            part["text"]
+                                .as_str()
+                                .or_else(|| part["refusal"].as_str())
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("message:{content}")
+            }
+            Some("function_call") => format!(
+                "function:{}:{}:{}",
+                item["name"].as_str().unwrap_or_default(),
+                item["namespace"].as_str().unwrap_or_default(),
+                item["arguments"].as_str().unwrap_or_default()
+            ),
+            Some("custom_tool_call") => format!(
+                "custom:{}:{}",
+                item["name"].as_str().unwrap_or_default(),
+                item["input"].as_str().unwrap_or_default()
+            ),
+            Some("tool_search_call") => {
+                format!("tool_search:{}", item["arguments"])
+            }
+            other => format!("other:{}", other.unwrap_or_default()),
+        })
+        .collect()
+}
+
+fn mixed_translation_fixture() -> (ToolShape, Vec<Value>) {
+    let shape = ToolShape::from_request(&json!({
+        "tools": [{
+            "type": "namespace",
+            "name": "fs",
+            "tools": [{ "type": "function", "name": "read" }]
+        }, {
+            "type": "custom",
+            "name": "apply_patch"
+        }, {
+            "type": "tool_search"
+        }]
+    }));
+    let chunks = vec![
+        json!({
+            "id": "chatcmpl-mixed",
+            "model": "upstream-model",
+            "created": 42,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "reasoning_content": "think",
+                    "content": " answer"
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-read",
+                        "function": {
+                            "name": "fs__read",
+                            "arguments": "{\"path\":"
+                        }
+                    }, {
+                        "index": 1,
+                        "id": "call-patch",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": "{\"input\":\"patch "
+                        }
+                    }, {
+                        "index": 2,
+                        "id": "call-search",
+                        "function": {
+                            "name": "openai_compat_tool_search",
+                            "arguments": "{\"query\":\"CNB "
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": { "arguments": "\"a.txt\"}" }
+                    }, {
+                        "index": 1,
+                        "function": { "arguments": "one\"}" }
+                    }, {
+                        "index": 2,
+                        "function": { "arguments": "models\"}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+        json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 7,
+                "total_tokens": 12
+            }
+        }),
+    ];
+    (shape, chunks)
+}
+
+fn assert_mixed_tool_events(events: &[TranslationEvent]) {
+    let started = events
+        .iter()
+        .filter_map(|event| match event {
+            TranslationEvent::ToolCallStarted {
+                output_index,
+                item_id,
+                raw_name,
+                name,
+                namespace,
+                kind,
+                call_id,
+                ..
+            } => Some((
+                *output_index,
+                item_id.clone(),
+                raw_name.clone(),
+                name.clone(),
+                namespace.clone(),
+                *kind,
+                call_id.clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started.len(), 3);
+    let expected_calls = [
+        (
+            2,
+            "fs__read",
+            "read",
+            Some("fs"),
+            ToolCallKind::Function,
+            "call-read",
+        ),
+        (
+            3,
+            "apply_patch",
+            "apply_patch",
+            None,
+            ToolCallKind::Custom,
+            "call-patch",
+        ),
+        (
+            4,
+            "openai_compat_tool_search",
+            "openai_compat_tool_search",
+            None,
+            ToolCallKind::ToolSearch,
+            "call-search",
+        ),
+    ];
+    for (index, raw_name, name, namespace, kind, call_id) in expected_calls {
+        assert!(started.iter().any(|call| {
+            call.0 == index
+                && call.2 == raw_name
+                && call.3 == name
+                && call.4.as_deref() == namespace
+                && call.5 == kind
+                && call.6 == call_id
+        }));
+    }
+    let delta_kinds = events
+        .iter()
+        .filter_map(|event| match event {
+            TranslationEvent::ToolCallArgumentsDelta { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for kind in [
+        ToolCallKind::Function,
+        ToolCallKind::Custom,
+        ToolCallKind::ToolSearch,
+    ] {
+        assert!(delta_kinds.contains(&kind), "missing delta kind {kind:?}");
+    }
+    let completed = events
+        .iter()
+        .filter_map(|event| match event {
+            TranslationEvent::ToolCallCompleted { output_index, item } => Some((
+                *output_index,
+                item["id"]
+                    .as_str()
+                    .expect("completed tool item has an id")
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (output_index, item_id, ..) in &started {
+        assert!(completed
+            .iter()
+            .any(|completed| completed.0 == *output_index && completed.1 == *item_id));
+    }
+}
+
+#[test]
+fn normalizer_collector_and_sse_renderer_share_mixed_output_contract() {
+    let (shape, chunks) = mixed_translation_fixture();
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_mixed".to_string(),
+        "requested".to_string(),
+        shape.clone(),
+    );
+    let mut events = Vec::new();
+    for chunk in &chunks {
+        events.extend(normalizer.push(chunk));
+    }
+    events.extend(normalizer.finish());
+
+    let terminals = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                TranslationEvent::ResponseCompleted { .. }
+                    | TranslationEvent::ResponseIncomplete { .. }
+                    | TranslationEvent::ResponseFailed { .. }
+            )
+        })
+        .count();
+    assert_eq!(terminals, 1);
+    let output_indices = events
+        .iter()
+        .filter_map(|event| match event {
+            TranslationEvent::ReasoningStarted { output_index, .. }
+            | TranslationEvent::MessageStarted { output_index, .. }
+            | TranslationEvent::ToolCallStarted { output_index, .. } => Some(*output_index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(output_indices, vec![0, 1, 2, 3, 4]);
+    assert_mixed_tool_events(&events);
+
+    let mut collector = ResponsesResponseCollector::new();
+    for event in &events {
+        collector.push(event);
+    }
+    let response = collector.finish().unwrap();
+    let expected = vec![
+        "reasoning:think".to_string(),
+        "message:output_text: answer".to_string(),
+        "function:read:fs:{\"path\":\"a.txt\"}".to_string(),
+        "custom:apply_patch:patch one".to_string(),
+        "tool_search:{\"query\":\"CNB models\"}".to_string(),
+    ];
+    assert_eq!(output_signature(&response), expected);
+    assert_eq!(response["model"], "upstream-model");
+    assert_eq!(response["created_at"], 42);
+    assert_eq!(response["usage"]["total_tokens"], 12);
+
+    let mut stream =
+        ResponsesStream::with_shape("resp_mixed_sse".to_string(), "requested".to_string(), shape);
+    let mut sse = Vec::new();
+    for chunk in &chunks {
+        sse.extend(stream.push(chunk));
+    }
+    sse.extend(stream.finish());
+    let completed = terminal_response(&sse, "response.completed");
+    assert_eq!(output_signature(&completed["response"]), expected);
+    assert_eq!(completed["response"]["usage"]["total_tokens"], 12);
+}
+
+#[test]
+fn refusal_only_events_render_and_collect_to_the_same_message() {
+    let chunks = [
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "refusal": "not " },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "refusal": "allowed" },
+                "finish_reason": "stop"
+            }]
+        }),
+    ];
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_refusal_matrix".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let mut events = normalizer.push(&chunks[0]);
+    events.extend(normalizer.push(&chunks[1]));
+    events.extend(normalizer.finish());
+    let mut collector = ResponsesResponseCollector::new();
+    for event in &events {
+        collector.push(event);
+    }
+    let collected = collector.finish().unwrap();
+
+    let mut stream =
+        ResponsesStream::new("resp_refusal_matrix_sse".to_string(), "model".to_string());
+    let mut sse = stream.push(&chunks[0]);
+    sse.extend(stream.push(&chunks[1]));
+    sse.extend(stream.finish());
+    let completed = terminal_response(&sse, "response.completed");
+
+    assert_eq!(
+        output_signature(&collected),
+        vec!["message:refusal:not allowed".to_string()]
+    );
+    assert_eq!(
+        output_signature(&collected),
+        output_signature(&completed["response"])
+    );
+}
+
+#[test]
+fn first_finish_reason_is_not_overwritten_by_a_later_completion_chunk() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_finish_reason".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let mut events = normalizer.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "complete" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(normalizer.push(&json!({
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "length"
+        }]
+    })));
+    events.extend(normalizer.finish());
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseCompleted { response }
+            if response["status"] == "completed"
+                && response["output"][0]["content"][0]["text"] == "complete"
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, TranslationEvent::ResponseIncomplete { .. })));
+}
+
+#[test]
+fn stream_budget_counts_utf8_bytes_for_text_reasoning_refusal_and_custom_input() {
+    for field in ["content", "reasoning_content", "refusal"] {
+        let mut exact =
+            ResponsesStream::new(format!("resp_utf8_exact_{field}"), "model".to_string())
+                .with_max_bytes(6);
+        let mut events = exact.push(&json!({
+            "choices": [{
+                "delta": { field: "你好" },
+                "finish_reason": "stop"
+            }]
+        }));
+        events.extend(exact.finish());
+        assert_eq!(
+            named_events(&events, "response.completed").len(),
+            1,
+            "field {field} should fit exactly: {:?}",
+            event_names(&events)
+        );
+        assert_eq!(
+            named_events(&events, "response.failed"),
+            Vec::<Value>::new()
+        );
+
+        let mut too_small =
+            ResponsesStream::new(format!("resp_utf8_over_{field}"), "model".to_string())
+                .with_max_bytes(5);
+        let mut events = too_small.push(&json!({
+            "choices": [{
+                "delta": { field: "你好" },
+                "finish_reason": "stop"
+            }]
+        }));
+        events.extend(too_small.finish());
+        assert_eq!(
+            named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+            "response_too_large"
+        );
+    }
+
+    let shape = ToolShape::from_request(&json!({
+        "tools": [{ "type": "custom", "name": "apply_patch" }]
+    }));
+    let arguments = "{\"input\":\"你好\"}";
+    let exact_limit = arguments.len() + 1 + "apply_patch".len();
+    let mut exact = ResponsesStream::with_shape(
+        "resp_custom_utf8_exact".to_string(),
+        "model".to_string(),
+        shape.clone(),
+    )
+    .with_max_bytes(exact_limit);
+    let mut events = exact.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "c",
+                    "function": { "name": "apply_patch", "arguments": arguments }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    events.extend(exact.finish());
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(completed["response"]["output"][0]["input"], "你好");
+
+    let mut too_small = ResponsesStream::with_shape(
+        "resp_custom_utf8_over".to_string(),
+        "model".to_string(),
+        shape,
+    )
+    .with_max_bytes(exact_limit - 1);
+    let mut events = too_small.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "c",
+                    "function": { "name": "apply_patch", "arguments": arguments }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    events.extend(too_small.finish());
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+}
+
+#[test]
+fn usage_only_stream_fails_and_unknown_finish_reason_remains_completed() {
+    let mut usage_only = ChatEventNormalizer::new(
+        "resp_usage_only".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let mut events = usage_only.push(&json!({
+        "choices": [],
+        "usage": { "total_tokens": 1 }
+    }));
+    events.extend(usage_only.finish());
+    let failed = events
+        .iter()
+        .find_map(|event| match event {
+            TranslationEvent::ResponseFailed { error, .. } => Some(error),
+            _ => None,
+        })
+        .expect("usage-only stream must fail");
+    assert_eq!(failed.code(), "incomplete_stream");
+
+    let mut unknown = ChatEventNormalizer::new(
+        "resp_unknown_finish".to_string(),
+        "model".to_string(),
+        ToolShape::default(),
+    );
+    let mut events = unknown.push(&json!({
+        "choices": [{
+            "delta": { "content": "done" },
+            "finish_reason": "provider_terminal_state"
+        }]
+    }));
+    events.extend(unknown.finish());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranslationEvent::ResponseCompleted { response }
+            if response["status"] == "completed"
+                && response["output"][0]["content"][0]["text"] == "done"
+    )));
+}
+
+#[test]
+fn diagnostics_match_between_top_level_and_input_carried_tools() {
+    let top_level = json!({
+        "model": "model",
+        "tools": [{ "type": "web_search" }]
+    });
+    let carried = json!({
+        "model": "model",
+        "input": [{
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{ "type": "web_search" }]
+        }]
+    });
+
+    assert_eq!(
+        feature_diagnostics(&top_level),
+        feature_diagnostics(&carried)
+    );
+    let top_level_prepared =
+        prepare_responses(&top_level, false, TranslationOptions::default()).unwrap();
+    let carried_prepared =
+        prepare_responses(&carried, false, TranslationOptions::default()).unwrap();
+    assert_eq!(
+        top_level_prepared.diagnostics(),
+        carried_prepared.diagnostics()
+    );
+    assert!(feature_diagnostics(&top_level).iter().all(|diagnostic| {
+        !diagnostic.blocking
+            && diagnostic.feature == "hosted:web_search"
+            && diagnostic.disposition == FeatureDisposition::Ignored
+    }));
+}
+
 #[test]
 fn translates_instructions_messages_images_and_tools() {
     let request = json!({

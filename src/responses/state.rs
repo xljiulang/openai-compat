@@ -323,12 +323,14 @@ impl StateMachine {
                     return events;
                 }
             }
-            if let Some(reason) = choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .filter(|reason| !reason.is_empty() && *reason != "null")
-            {
-                self.finish_reason = Some(reason.to_string());
+            if self.finish_reason.is_none() {
+                if let Some(reason) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| !reason.is_empty() && *reason != "null")
+                {
+                    self.finish_reason = Some(reason.to_string());
+                }
             }
             if matches!(
                 choice.get("finish_reason").and_then(Value::as_str),

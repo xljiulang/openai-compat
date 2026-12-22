@@ -288,3 +288,59 @@ fn aggregation_stores_refusal_on_the_message_field() {
     assert_eq!(result["choices"][0]["message"]["refusal"], "not allowed");
     assert!(result["choices"][0]["message"].get("content").is_some());
 }
+
+#[test]
+fn process_sse_line_accepts_crlf_and_whitespace_after_data_prefix() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        b"data:   {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n",
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data:   [DONE]  \r\n").unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "ok");
+    assert_eq!(result["choices"][0]["finish_reason"], "stop");
+}
+
+#[test]
+fn aggregation_accepts_a_finish_reason_without_done_marker() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"content":"complete"},"finish_reason":"stop"}]}"#,
+    )
+    .unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "complete");
+    assert_eq!(result["choices"][0]["finish_reason"], "stop");
+}
+
+#[test]
+fn aggregation_keeps_interleaved_multiple_choices_stable() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":1,"delta":{"content":"second "},"finish_reason":null}]}"#,
+    )
+    .unwrap();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":"stop"}]}"#,
+    )
+    .unwrap();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":1,"delta":{"content":"choice"},"finish_reason":"stop"}],"usage":{"total_tokens":2}}"#,
+    )
+    .unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["index"], 0);
+    assert_eq!(result["choices"][0]["message"]["content"], "first");
+    assert_eq!(result["choices"][1]["index"], 1);
+    assert_eq!(result["choices"][1]["message"]["content"], "second choice");
+    assert_eq!(result["usage"]["total_tokens"], 2);
+}
