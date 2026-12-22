@@ -5,12 +5,29 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.2] - 2026-12-22
 
 ### Fixed
 
 - The first non-empty Chat `finish_reason` is retained when later completion
   chunks repeat or replace it.
+- Continuous text and refusal output now share one assistant message item with
+  ordered content parts in the event normalizer, collector and SSE renderer.
+
+### Changed
+
+- The Responses state machine emits typed `TranslationEvent` values directly,
+  removing event-name/JSON compatibility adapters and duplicate terminal SSE
+  construction.
+- Responses diagnostics are generated once as structured decisions, then
+  sorted, deduplicated and projected to the compatibility detail helpers.
+
+### Internal
+
+- Split Chat request preparation, SSE accumulation and SSE line processing into
+  private modules.
+- Split Responses state, request conversion and tests by responsibility while
+  preserving the public API and all existing test cases.
 
 ## [0.4.1] - 2026-12-22
 
@@ -34,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `MediaCapabilities` for structured image URL, file and audio input
   capability declarations; unresolved `file_id` media now degrades explicitly.
 - Added the public `TranslationEvent` API and `ChatEventNormalizer` for
-  fine-grained, protocol-neutral Chat-to-Responses translation events.
+  fine-grained, semantic Chat-to-Responses translation events with
+  Responses-compatible snapshots.
 - Added `ResponsesResponseCollector` and `chat_to_events` so callers can
   collect the same event stream into a complete Responses object.
 
