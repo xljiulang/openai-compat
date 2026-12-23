@@ -5,15 +5,14 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.2] - 2026-12-23
 
 ### Fixed
 
-- Chat and Responses stream translation now stop accepting output deltas for a
-  choice after its first non-empty `finish_reason`, while still accepting
-  usage, metadata and terminal errors.
-- Unknown Responses content parts that happen to carry a `text` field are now
-  diagnosed instead of being silently dropped.
+- Restored lenient stream handling so non-standard upstreams can continue
+  sending content, reasoning and tool deltas after the first `finish_reason`.
+  The first finish reason remains unchanged, while `[DONE]`, errors and the
+  final `finish()` call remain the terminal boundaries.
 
 ## [0.5.1] - 2026-12-23
 
@@ -35,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before a Chat request is forwarded upstream.
 - Usage totals saturate rather than overflowing, and
   `force_top_level_stream_true` leaves invalid JSON unchanged.
+- Chat and Responses stream translation stop accepting output deltas for a
+  choice after its first non-empty `finish_reason`, while still accepting
+  usage, metadata and terminal errors.
+- Unknown Responses content parts that happen to carry a `text` field are
+  diagnosed instead of being silently dropped.
 
 ## [0.5.0] - 2026-12-23
 

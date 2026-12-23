@@ -120,7 +120,7 @@ fn aggregation_combines_text_reasoning_and_tools() {
     .unwrap();
     process_sse_line(
         &mut accumulator,
-        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"run","arguments":"{\"a\":"}}]},"finish_reason":null}]}"#,
+        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"run","arguments":"{\"a\":"}}]},"finish_reason":"tool_calls"}]}"#,
     )
     .unwrap();
     process_sse_line(
@@ -369,7 +369,7 @@ fn aggregation_ignores_payloads_after_done() {
 }
 
 #[test]
-fn aggregation_ignores_late_output_for_one_finished_choice_only() {
+fn aggregation_accepts_late_output_without_overwriting_finish_reason() {
     let mut accumulator = ChatCompletionAccumulator::default();
     process_sse_line(
         &mut accumulator,
@@ -378,13 +378,14 @@ fn aggregation_ignores_late_output_for_one_finished_choice_only() {
     .unwrap();
     process_sse_line(
         &mut accumulator,
-        br#"data: {"choices":[{"index":0,"delta":{"content":" ignored"},"finish_reason":null},{"index":1,"delta":{"content":"choice"},"finish_reason":"stop"}]}"#,
+        br#"data: {"choices":[{"index":0,"delta":{"content":" late"},"finish_reason":"length"},{"index":1,"delta":{"content":"choice"},"finish_reason":"stop"}]}"#,
     )
     .unwrap();
     process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
 
     let result = accumulator.finish("model").unwrap();
-    assert_eq!(result["choices"][0]["message"]["content"], "first");
+    assert_eq!(result["choices"][0]["message"]["content"], "first late");
+    assert_eq!(result["choices"][0]["finish_reason"], "stop");
     assert_eq!(result["choices"][1]["message"]["content"], "second choice");
 }
 
