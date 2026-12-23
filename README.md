@@ -38,10 +38,13 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.4.2" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.5.0" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。
+
+跨协议共享能力直接位于 `openai_compat::{error, reasoning, roles}`；
+`chat` 与 `responses` 不再重复导出这些入口。
 
 ### Chat 请求准备
 
@@ -159,7 +162,7 @@ let terminal = normalizer.finish();
 
 ## 关键契约
 
-- 所有失败都返回统一的 `CompatError`，用 `ErrorKind` 区分
+- 所有失败都返回统一的 `error::CompatError`，用 `error::ErrorKind` 区分
   `InvalidInput`、`Upstream`、`IncompleteStream`、`LimitExceeded`、
   `NameConflict`；`code` / `error_type` / `param` / `retryable` 可直接映射到
   客户端错误体。
@@ -183,9 +186,14 @@ let terminal = normalizer.finish();
 - 工具调用缺函数名会返回 `Upstream`；缺 `call_id` 时按顺序合成
   `call_<index>`。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
   `{"query": ...}`。
+- reasoning output item 可以携带不透明的
+  `openai_compat_reasoning_state` 扩展字段，用于在兼容上游之间保留
+  signature、加密状态和 provider-specific reasoning 数据。库自动识别常见
+  字段形状，不需要调用方配置 provider 或 adapter；下游客户端需要原样回传
+  该字段。
 - `PreparedResponses::diagnostics()` 提供结构化的
   `FeatureDiagnostic`，只包含允许继续处理的 `Ignored` 与 `Degraded` 项；
-  阻断项在准备阶段通过 `CompatError` 返回。独立调用
+  阻断项在准备阶段通过 `error::CompatError` 返回。独立调用
   `feature_diagnostics()` 可以查看全部处置类型。`ignored()` 与
   `unsupported()` 仍保留兼容访问器。
 - `store`、`include`、`safety_identifier` 会被记录为 `Ignored`；
@@ -210,7 +218,7 @@ let terminal = normalizer.finish();
 - HTTP 路由、CORS、鉴权、超时、重试和 tracing。
 - 提示词注入、品牌替换、User-Agent 策略等业务规则。
 - 日志、指标、运营与部署逻辑。
-- 反向路径（Chat 客户端 → Responses 上游）的翻译，目前尚未实现。
+- 反向路径（Chat 客户端 → Responses 上游）的翻译不属于本项目范围，明确不提供。
 
 它同样不依赖、也不假设某个特定宿主存在：任何 Rust 程序都可以把它当作普通
 依赖使用。

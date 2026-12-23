@@ -1,5 +1,6 @@
 use super::super::{ResponseCleaner, TranslationEvent, Value};
 use super::StateMachine;
+use crate::reasoning::{reasoning_text, ReasoningState, REASONING_STATE_FIELD};
 use std::borrow::Cow;
 
 fn clean_text<'a>(cleaner: Option<&ResponseCleaner>, text: &'a str) -> Cow<'a, str> {
@@ -78,20 +79,33 @@ impl StateMachine {
     }
 
     pub(super) fn reasoning_done(&mut self) -> Vec<TranslationEvent> {
-        let Some(track) = self.reasoning.take() else {
+        let mut events = Vec::new();
+        let track = if let Some(track) = self.reasoning.take() {
+            track
+        } else if self.reasoning_state.is_some() {
+            events.extend(self.reasoning_start());
+            let Some(track) = self.reasoning.take() else {
+                return events;
+            };
+            track
+        } else {
             return Vec::new();
         };
         self.reasoning_pending.clear();
-        let item = super::super::json!({
+        let mut item = super::super::json!({
             "id": track.id,
             "type": "reasoning",
             "summary": [{ "type": "summary_text", "text": track.text }]
         });
+        if let Some(state) = self.reasoning_state.take() {
+            item[REASONING_STATE_FIELD] = state.to_extension();
+        }
         self.output.push(item.clone());
-        vec![TranslationEvent::ReasoningCompleted {
+        events.push(TranslationEvent::ReasoningCompleted {
             output_index: track.index,
             item,
-        }]
+        });
+        events
     }
 
     pub(super) fn reasoning_delta(&mut self, delta: &str) -> Vec<TranslationEvent> {
@@ -111,6 +125,22 @@ impl StateMachine {
             delta: delta.to_string(),
         });
         events
+    }
+
+    pub(super) fn capture_reasoning_state(&mut self, delta: &Value) -> Vec<TranslationEvent> {
+        let Some(state) = ReasoningState::capture_from_chat(delta) else {
+            return Vec::new();
+        };
+        self.account(state.estimated_bytes());
+        if self.exceeded_limit() {
+            return Vec::new();
+        }
+        if let Some(existing) = &mut self.reasoning_state {
+            existing.merge(state);
+        } else {
+            self.reasoning_state = Some(state);
+        }
+        Vec::new()
     }
 
     pub(super) fn reasoning_text_fragment(&mut self, delta: &str) -> Vec<TranslationEvent> {
@@ -339,73 +369,4 @@ fn raw_reasoning_whitespace(delta: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
-}
-
-/// Extracts reasoning text from a Chat delta or message.
-///
-/// Upstreams disagree on the field: `reasoning_content` (`DeepSeek`, `Kimi`),
-/// `reasoning` (`OpenRouter`) or `reasoning_details[].text` (aggregated
-/// providers). Both the streaming translator and the non-streaming aggregator
-/// use this so the two paths cannot drift apart.
-pub fn reasoning_text(delta: &Value) -> Option<String> {
-    delta
-        .get("reasoning_content")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            delta
-                .get("reasoning")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            let reasoning = delta.get("reasoning")?;
-            for key in ["content", "text", "summary"] {
-                if let Some(text) = reasoning
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                {
-                    return Some(text.to_string());
-                }
-            }
-            None
-        })
-        .or_else(|| {
-            let details = delta.get("reasoning_details")?;
-            let parts = match details {
-                Value::Array(parts) => parts.iter().collect::<Vec<_>>(),
-                other => vec![other],
-            };
-            let text = parts
-                .into_iter()
-                .filter_map(reasoning_detail_text)
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            (!text.trim().is_empty()).then_some(text)
-        })
-}
-
-fn reasoning_detail_text(detail: &Value) -> Option<String> {
-    for key in ["text", "content", "summary"] {
-        if let Some(text) = detail
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-        {
-            return Some(text.to_string());
-        }
-    }
-    if let Some(parts) = detail.get("parts").and_then(Value::as_array) {
-        let text = parts
-            .iter()
-            .filter_map(reasoning_detail_text)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        return (!text.trim().is_empty()).then_some(text);
-    }
-    None
 }

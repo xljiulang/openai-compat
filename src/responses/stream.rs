@@ -421,9 +421,7 @@ fn sse_output_item_done(output_index: usize, item: &Value) -> Bytes {
     )
 }
 
-pub use super::state::reasoning_text;
-
-fn error_json(error: &crate::CompatError) -> Value {
+fn error_json(error: &crate::error::CompatError) -> Value {
     json!({
         "type": error.error_type(),
         "code": error.code(),

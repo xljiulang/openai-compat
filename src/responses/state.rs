@@ -2,12 +2,9 @@ mod message;
 mod response;
 mod tool;
 
-pub use message::reasoning_text;
-
-use super::{
-    json, normalize_chat_error, InlineThinkSplitter, ResponseCleaner, ToolShape, TranslationEvent,
-    Value,
-};
+use super::{json, InlineThinkSplitter, ResponseCleaner, ToolShape, TranslationEvent, Value};
+use crate::error::{normalize_chat_error, ChatErrorInfo, CompatError, ErrorKind};
+use crate::reasoning::ReasoningState;
 use message::{MessageTrack, TextTrack};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +23,7 @@ pub(super) struct StateMachine {
     next_index: usize,
     reasoning: Option<TextTrack>,
     reasoning_pending: String,
+    reasoning_state: Option<ReasoningState>,
     message: Option<MessageTrack>,
     text_pending: String,
     inline_think: InlineThinkSplitter,
@@ -36,20 +34,20 @@ pub(super) struct StateMachine {
     finish_reason: Option<String>,
     usage: Option<Value>,
     choice_index: Option<usize>,
-    failure: Option<crate::CompatError>,
+    failure: Option<CompatError>,
     finished: bool,
     cleaner: Option<ResponseCleaner>,
     max_bytes: usize,
     bytes_received: usize,
 }
 
-fn upstream_error(code: impl Into<String>, message: impl Into<String>) -> crate::CompatError {
-    crate::CompatError::new(crate::ErrorKind::Upstream, code, "upstream_error", message)
+fn upstream_error(code: impl Into<String>, message: impl Into<String>) -> CompatError {
+    CompatError::new(ErrorKind::Upstream, code, "upstream_error", message)
 }
 
-fn compat_error_from_chat_info(info: super::ChatErrorInfo) -> crate::CompatError {
-    let mut error = crate::CompatError::new(
-        crate::ErrorKind::Upstream,
+fn compat_error_from_chat_info(info: ChatErrorInfo) -> CompatError {
+    let mut error = CompatError::new(
+        ErrorKind::Upstream,
         info.code.unwrap_or_else(|| "upstream_error".to_string()),
         info.error_type,
         info.message,
@@ -78,6 +76,7 @@ impl StateMachine {
             next_index: 0,
             reasoning: None,
             reasoning_pending: String::new(),
+            reasoning_state: None,
             message: None,
             text_pending: String::new(),
             inline_think: InlineThinkSplitter::default(),
@@ -189,6 +188,11 @@ impl StateMachine {
                 self.choice_index = Some(choice_index);
             }
             let delta = choice.get("delta").unwrap_or(&Value::Null);
+            events.extend(self.capture_reasoning_state(delta));
+            if self.exceeded_limit() {
+                events.extend(self.finish());
+                return events;
+            }
             if let Some(reasoning) = self.reasoning_fragment(delta) {
                 events.extend(self.reasoning_text_fragment(&reasoning));
                 if self.exceeded_limit() {

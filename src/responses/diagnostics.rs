@@ -8,6 +8,7 @@ use super::request::text::text_format_kind;
 use super::request::{is_compaction_turn, is_handled_input_type};
 use super::tools::ToolNote;
 use super::{collect_declared_tools, DeclaredTools, TranslationOptions, Value};
+use crate::reasoning::{ReasoningState, REASONING_STATE_FIELD};
 
 /// How a Responses feature was handled by the Chat translation layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +208,21 @@ fn collect_input_items(
             Some(name) => {
                 if !is_handled_input_type(name) {
                     diagnostics.push(ignored(name, format!("input.item:{name}")));
+                } else if name == "reasoning" && object.contains_key(REASONING_STATE_FIELD) {
+                    match object
+                        .get(REASONING_STATE_FIELD)
+                        .and_then(ReasoningState::from_extension)
+                    {
+                        Some(_) => diagnostics.push(FeatureDiagnostic {
+                            feature: "reasoning.state".to_string(),
+                            disposition: FeatureDisposition::Forwarded,
+                            reason: "reasoning.state:preserved".to_string(),
+                            blocking: false,
+                        }),
+                        None => {
+                            diagnostics.push(ignored("reasoning.state", "reasoning.state:invalid"));
+                        }
+                    }
                 } else if name == "input_file" && !options.supports_file_input() {
                     diagnostics.push(media_diagnostic(
                         "input_file_unsupported",

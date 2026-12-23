@@ -1,4 +1,5 @@
 use super::*;
+use crate::roles::RoleChanges;
 use serde_json::Value;
 
 #[test]
@@ -100,7 +101,7 @@ fn chat_accumulator_enforces_its_configured_limit() {
         .push_data(r#"{"choices":[{"index":0}]}"#)
         .unwrap_err();
 
-    assert_eq!(error.kind(), crate::ErrorKind::LimitExceeded);
+    assert_eq!(error.kind(), crate::error::ErrorKind::LimitExceeded);
     assert!(error.message().contains("configured limit"));
 }
 
@@ -161,7 +162,7 @@ fn aggregation_rejects_truncated_and_error_streams() {
     )
     .unwrap();
     assert_eq!(
-        accumulator.finish("model").unwrap_err().code,
+        accumulator.finish("model").unwrap_err().code(),
         "incomplete_stream"
     );
 
@@ -194,7 +195,7 @@ fn malformed_upstream_json_is_an_upstream_error() {
     let mut accumulator = ChatCompletionAccumulator::default();
     let error = process_sse_line(&mut accumulator, b"data: {not json").unwrap_err();
 
-    assert_eq!(error.kind(), crate::ErrorKind::Upstream);
+    assert_eq!(error.kind(), crate::error::ErrorKind::Upstream);
     assert!(
         error.message().is_ascii(),
         "error message should stay in English: {}",
@@ -207,7 +208,7 @@ fn incomplete_stream_messages_are_english() {
     let accumulator = ChatCompletionAccumulator::default();
     let error = accumulator.finish("model").unwrap_err();
 
-    assert_eq!(error.kind(), crate::ErrorKind::IncompleteStream);
+    assert_eq!(error.kind(), crate::error::ErrorKind::IncompleteStream);
     assert!(
         error.message().is_ascii(),
         "error message should stay in English: {}",

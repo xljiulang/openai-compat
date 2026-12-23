@@ -1,4 +1,6 @@
-use crate::{ChatError, CompatError, ErrorKind};
+use crate::error::normalize_chat_error;
+use crate::error::{CompatError, ErrorKind};
+use crate::reasoning::{reasoning_text, ReasoningState, REASONING_STATE_FIELD};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -16,6 +18,7 @@ struct AggregateChoice {
     content: String,
     content_parts: Vec<Value>,
     reasoning_content: String,
+    reasoning_state: Option<ReasoningState>,
     refusal: String,
     has_content: bool,
     tool_calls: BTreeMap<usize, AggregateToolCall>,
@@ -76,7 +79,7 @@ impl ChatCompletionAccumulator {
     // Long but linear chunk decoder; splitting per-field extraction would
     // scatter aggregate state updates that must stay atomic per chunk.
     #[allow(clippy::too_many_lines)]
-    pub fn push_data(&mut self, payload: &str) -> Result<(), ChatError> {
+    pub fn push_data(&mut self, payload: &str) -> Result<(), CompatError> {
         if self.max_bytes == 0 {
             return Err(limit_exceeded());
         }
@@ -103,7 +106,7 @@ impl ChatCompletionAccumulator {
             return Err(normalized_chat_error(error));
         }
         if chunk.get("choices").is_none() {
-            let normalized = crate::responses::normalize_chat_error(Some(&chunk));
+            let normalized = normalize_chat_error(Some(&chunk));
             let has_error_shape = chunk.get("detail").is_some()
                 || chunk.get("message").is_some()
                 || (chunk.get("base_resp").is_some() && chunk.get("usage").is_none());
@@ -182,8 +185,15 @@ impl ChatCompletionAccumulator {
             {
                 state.refusal.push_str(refusal);
             }
-            if let Some(reasoning) = crate::responses::reasoning_text(delta) {
+            if let Some(reasoning) = reasoning_text(delta) {
                 state.reasoning_content.push_str(&reasoning);
+            }
+            if let Some(incoming_state) = ReasoningState::capture_from_chat(delta) {
+                if let Some(existing_state) = &mut state.reasoning_state {
+                    existing_state.merge(incoming_state);
+                } else {
+                    state.reasoning_state = Some(incoming_state);
+                }
             }
             if let Some(function_call) = delta
                 .get("function_call")
@@ -259,7 +269,7 @@ impl ChatCompletionAccumulator {
     // The validation order is part of the error contract; keeping it linear makes
     // each rejection reason visible in one place.
     #[allow(clippy::too_many_lines)]
-    pub fn finish(self, requested_model: &str) -> Result<Value, ChatError> {
+    pub fn finish(self, requested_model: &str) -> Result<Value, CompatError> {
         if !self.saw_done && !self.saw_finish {
             return Err(CompatError::new(
                 ErrorKind::IncompleteStream,
@@ -305,6 +315,9 @@ impl ChatCompletionAccumulator {
                 });
                 if !choice.reasoning_content.is_empty() {
                     message["reasoning_content"] = Value::String(choice.reasoning_content);
+                }
+                if let Some(state) = choice.reasoning_state {
+                    message[REASONING_STATE_FIELD] = state.to_extension();
                 }
                 if !choice.refusal.is_empty() {
                     message["refusal"] = Value::String(choice.refusal);
@@ -409,7 +422,7 @@ impl ChatCompletionAccumulator {
     }
 }
 
-fn limit_exceeded() -> ChatError {
+fn limit_exceeded() -> CompatError {
     CompatError::new(
         ErrorKind::LimitExceeded,
         "upstream_server_error",
@@ -419,9 +432,9 @@ fn limit_exceeded() -> ChatError {
     .with_retryable(true)
 }
 
-fn normalized_chat_error(value: &Value) -> ChatError {
-    let normalized = crate::responses::normalize_chat_error(Some(value));
-    let mut error = ChatError::new(
+fn normalized_chat_error(value: &Value) -> CompatError {
+    let normalized = normalize_chat_error(Some(value));
+    let mut error = CompatError::new(
         ErrorKind::Upstream,
         normalized
             .code

@@ -61,7 +61,7 @@ impl ChatEventNormalizer {
     pub fn push_completion(
         &mut self,
         chat: &Value,
-    ) -> Result<Vec<TranslationEvent>, crate::CompatError> {
+    ) -> Result<Vec<TranslationEvent>, crate::error::CompatError> {
         let chunk = completion_to_chunk(chat)?;
         let mut events = self.push(&chunk);
         events.extend(self.finish());
@@ -81,7 +81,7 @@ pub fn chat_to_events(
     model: &str,
     shape: &ToolShape,
     cleaner: Option<ResponseCleaner>,
-) -> Result<Vec<TranslationEvent>, crate::CompatError> {
+) -> Result<Vec<TranslationEvent>, crate::error::CompatError> {
     let mut normalizer = ChatEventNormalizer::with_shape_and_cleaner(
         response_id_for_chat(chat),
         model.to_string(),
@@ -100,10 +100,10 @@ fn response_id_for_chat(chat: &Value) -> String {
     format!("resp_{}", chat_id.trim_start_matches("chatcmpl-"))
 }
 
-fn completion_to_chunk(chat: &Value) -> Result<Value, crate::CompatError> {
+fn completion_to_chunk(chat: &Value) -> Result<Value, crate::error::CompatError> {
     let Some(object) = chat.as_object() else {
-        return Err(crate::CompatError::new(
-            crate::ErrorKind::InvalidInput,
+        return Err(crate::error::CompatError::new(
+            crate::error::ErrorKind::InvalidInput,
             "invalid_request",
             "invalid_request_error",
             "Chat completion must be a JSON object",

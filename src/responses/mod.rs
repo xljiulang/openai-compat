@@ -8,7 +8,6 @@ const MISSING_TOOL_OUTPUT: &str =
 
 mod canonical;
 mod diagnostics;
-mod error;
 mod events;
 mod inline_think;
 mod media;
@@ -35,9 +34,6 @@ pub use response::{
 };
 pub use stream::ResponsesStream;
 pub use tools::ToolShape;
-
-pub use error::{normalize_chat_error, normalize_chat_error_text, ChatErrorInfo};
-pub use stream::reasoning_text;
 
 use inline_think::InlineThinkSplitter;
 use media::{extract_tool_output_media, flush_tool_media};

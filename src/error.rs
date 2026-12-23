@@ -1,4 +1,114 @@
+//! Compatibility errors and normalization of upstream Chat error payloads.
+
 use serde_json::Value;
+
+/// Machine-readable category for a compatibility failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The caller supplied a request this crate cannot translate.
+    InvalidInput,
+    /// The upstream answered with an error or a malformed payload.
+    Upstream,
+    /// The upstream stream ended before it was complete.
+    IncompleteStream,
+    /// A payload or stream exceeded its configured byte limit.
+    LimitExceeded,
+    /// A caller-supplied name collides with a name this crate reserves.
+    NameConflict,
+}
+
+/// Unified error produced by the compatibility crate.
+///
+/// The fields mirror the `OpenAI` error body so a caller can forward them to the
+/// client with minimal reshaping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompatError {
+    kind: ErrorKind,
+    code: String,
+    error_type: String,
+    message: String,
+    param: Option<String>,
+    retryable: bool,
+}
+
+impl CompatError {
+    /// Builds an error from its category and OpenAI-shaped fields.
+    pub fn new(
+        kind: ErrorKind,
+        code: impl Into<String>,
+        error_type: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            code: code.into(),
+            error_type: error_type.into(),
+            message: message.into(),
+            param: None,
+            retryable: false,
+        }
+    }
+
+    /// Records the request parameter the failure points at.
+    #[must_use]
+    pub fn with_param(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
+    }
+
+    /// Marks whether retrying the same request may succeed.
+    #[must_use]
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// Returns the failure category.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the machine-readable error code.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Returns the OpenAI-style error type.
+    #[must_use]
+    pub fn error_type(&self) -> &str {
+        &self.error_type
+    }
+
+    /// Returns the human-readable message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the request parameter this failure points at, when known.
+    #[must_use]
+    pub fn param(&self) -> Option<&str> {
+        self.param.as_deref()
+    }
+
+    /// Reports whether retrying the same request may succeed.
+    #[must_use]
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+}
+
+impl std::fmt::Display for CompatError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CompatError {}
 
 /// Upstream Chat error fields normalized into the Responses error shape.
 ///

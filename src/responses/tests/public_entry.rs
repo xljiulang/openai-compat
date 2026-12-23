@@ -1,4 +1,6 @@
 use super::*;
+use crate::error::{normalize_chat_error, normalize_chat_error_text};
+use crate::reasoning::reasoning_text;
 
 #[test]
 fn cleaner_closure_captures_per_request_state() {

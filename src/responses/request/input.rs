@@ -3,6 +3,7 @@ use super::message::{
     append_reasoning, merge_assistant_content, message_content, reasoning_item_text, value_to_text,
 };
 use super::{json, TranslationOptions, Value, DEGRADED_INPUT_TYPES};
+use crate::reasoning::{ReasoningState, REASONING_STATE_FIELD};
 use std::collections::HashSet;
 
 fn hosted_item_context(item: &Value) -> String {
@@ -32,6 +33,7 @@ pub(super) fn translate_input_items(
 ) {
     let mut pending: Option<Value> = None;
     let mut reasoning: Option<String> = None;
+    let mut reasoning_state: Option<ReasoningState> = None;
     let mut media: Vec<Value> = Vec::new();
     let mut known_call_ids = HashSet::new();
     let mut orphan_outputs = Vec::new();
@@ -71,21 +73,32 @@ pub(super) fn translate_input_items(
                 super::super::flush_tool_media(messages, &mut media);
                 if role != "assistant" {
                     reasoning = None;
+                    reasoning_state = None;
                 }
                 let mut message = json!({
                     "role": role,
                     "content": message_content(item, options)
                 });
                 if role == "assistant" {
-                    if let Some(text) = reasoning.take() {
-                        message["reasoning_content"] = json!(text);
+                    let item_state = item
+                        .get(REASONING_STATE_FIELD)
+                        .and_then(ReasoningState::from_extension);
+                    if let Some(item_state) = item_state {
+                        merge_reasoning_state(&mut reasoning_state, item_state);
                     }
+                    attach_reasoning(&mut message, reasoning.take(), reasoning_state.take());
                 }
                 messages.push(message);
             }
             Some("reasoning") => {
                 let text = reasoning_item_text(item);
                 append_reasoning(&mut reasoning, text.clone());
+                if let Some(state) = item
+                    .get(REASONING_STATE_FIELD)
+                    .and_then(ReasoningState::from_extension)
+                {
+                    merge_reasoning_state(&mut reasoning_state, state);
+                }
             }
             Some("function_call" | "custom_tool_call" | "tool_search_call") => {
                 super::super::flush_tool_media(messages, &mut media);
@@ -153,6 +166,7 @@ pub(super) fn translate_input_items(
                     if let Some(calls) = message["tool_calls"].as_array_mut() {
                         calls.push(call);
                     }
+                    attach_reasoning(message, reasoning.take(), reasoning_state.take());
                 } else if let Some(message) = messages.last_mut().filter(|message| {
                     message.get("role").and_then(Value::as_str) == Some("assistant")
                 }) {
@@ -166,24 +180,14 @@ pub(super) fn translate_input_items(
                     if message.get("content").is_none() {
                         message["content"] = Value::Null;
                     }
-                    if let Some(text) = reasoning.take() {
-                        if let Some(existing) =
-                            message.get("reasoning_content").and_then(Value::as_str)
-                        {
-                            message["reasoning_content"] = json!(format!("{existing}\n{text}"));
-                        } else {
-                            message["reasoning_content"] = json!(text);
-                        }
-                    }
+                    attach_reasoning(message, reasoning.take(), reasoning_state.take());
                 } else {
                     let mut message = json!({
                         "role": "assistant",
                         "content": null,
                         "tool_calls": [call]
                     });
-                    if let Some(text) = reasoning.take() {
-                        message["reasoning_content"] = json!(text);
-                    }
+                    attach_reasoning(&mut message, reasoning.take(), reasoning_state.take());
                     pending = Some(message);
                 }
             }
@@ -244,4 +248,31 @@ pub(super) fn translate_input_items(
     flush_orphan_outputs(messages, &mut orphan_outputs, options);
     flush_pending(messages, &mut pending);
     super::super::flush_tool_media(messages, &mut media);
+}
+
+fn merge_reasoning_state(target: &mut Option<ReasoningState>, incoming: ReasoningState) {
+    if let Some(existing) = target {
+        existing.merge(incoming);
+    } else {
+        *target = Some(incoming);
+    }
+}
+
+fn attach_reasoning(message: &mut Value, text: Option<String>, state: Option<ReasoningState>) {
+    let state_has_visible = state
+        .as_ref()
+        .is_some_and(ReasoningState::has_visible_field);
+    if let Some(state) = state {
+        state.restore_to_chat(message);
+    }
+    if state_has_visible {
+        return;
+    }
+    if let Some(text) = text {
+        if let Some(existing) = message.get("reasoning_content").and_then(Value::as_str) {
+            message["reasoning_content"] = json!(format!("{existing}\n{text}"));
+        } else {
+            message["reasoning_content"] = json!(text);
+        }
+    }
 }

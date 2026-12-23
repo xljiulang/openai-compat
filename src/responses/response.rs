@@ -1,5 +1,5 @@
 use super::{json, ToolShape, TranslationEvent, Value};
-use crate::CompatError;
+use crate::error::{CompatError, ErrorKind};
 use std::sync::Arc;
 
 /// Cleanup applied to assistant text before it reaches the client.
@@ -13,7 +13,7 @@ pub type ResponseCleaner = Arc<dyn Fn(&str) -> String + Send + Sync>;
 ///
 /// # Errors
 ///
-/// Returns [`crate::ErrorKind::Upstream`] when the completion carries neither
+/// Returns [`ErrorKind::Upstream`] when the completion carries neither
 /// output nor a finish reason, or when a tool call's arguments are not a JSON
 /// object.
 pub fn chat_to_responses(
@@ -100,7 +100,7 @@ impl ResponsesResponseCollector {
         }
         let response = self.response.ok_or_else(|| {
             CompatError::new(
-                crate::ErrorKind::IncompleteStream,
+                ErrorKind::IncompleteStream,
                 "incomplete_stream",
                 "upstream_error",
                 "translation events ended without a terminal response",

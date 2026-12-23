@@ -5,6 +5,42 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+### Changed
+
+- **Breaking:** Shared Chat/Responses helpers now live in the crate-root
+  modules `error`, `reasoning` and `roles`:
+  `chat::normalize_roles`, `chat::RoleChanges` and `chat::ROLE_RULE_ID` moved
+  to `roles::*`; `responses::ChatErrorInfo`, `responses::normalize_chat_error*`
+  moved to `error::*`; and `responses::reasoning_text` moved to `reasoning::*`.
+- **Breaking:** `CompatError` and `ErrorKind` moved from the crate root to
+  `error::*`. The compatibility re-exports from `chat::*` and `responses::*`
+  were removed.
+
+### Removed
+
+- **Breaking:** The legacy `ChatError` type alias was removed; use
+  `error::CompatError`.
+
+### Added
+
+- Reasoning output items now carry an opaque `openai_compat_reasoning_state`
+  extension so private provider reasoning state can survive a Chat →
+  Responses → Chat round trip.
+- Internal reasoning-state recognition includes common `reasoning_details`,
+  signature, encrypted-content and provider-extension fields. No public
+  provider/adapter configuration is required.
+
+### Fixed
+
+- Reasoning state is preserved consistently by streaming translation, the
+  response collector, `chat_to_responses` and `ChatCompletionAccumulator`.
+- Invalid or incompatible reasoning-state extensions fall back to visible
+  reasoning text instead of being sent upstream.
+- Private reasoning state is included in the stream byte budget and is not
+  rendered as visible reasoning content.
+
 ## [0.4.2] - 2026-12-22
 
 ### Fixed
@@ -208,7 +244,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools, media relocation, reasoning extraction, compaction handling and usage
   mapping.
 
-[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/xljiulang/openai-compat/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/xljiulang/openai-compat/releases/tag/v0.4.3
 [0.4.1]: https://github.com/xljiulang/openai-compat/releases/tag/v0.4.1
 [0.4.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.4.0
 [0.3.0]: https://github.com/xljiulang/openai-compat/releases/tag/v0.3.0

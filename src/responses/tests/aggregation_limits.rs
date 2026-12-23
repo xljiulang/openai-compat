@@ -1,4 +1,5 @@
 use super::*;
+use crate::reasoning::reasoning_text;
 
 #[test]
 fn null_include_usage_is_filled_in() {
@@ -21,7 +22,7 @@ fn multiple_choices_are_rejected_in_requests_and_responses() {
         "n": 2
     });
     let error = responses_to_chat(&request, true).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
     assert_eq!(error.param(), Some("n"));
 
     let chat = json!({
@@ -31,7 +32,7 @@ fn multiple_choices_are_rejected_in_requests_and_responses() {
         ]
     });
     let error = chat_to_responses(&chat, "model", &ToolShape::default()).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Upstream);
+    assert_eq!(error.kind(), crate::error::ErrorKind::Upstream);
     assert_eq!(error.code(), "multiple_choices_unsupported");
 
     let mut stream = ResponsesStream::new("resp_multi".to_string(), "model".to_string());

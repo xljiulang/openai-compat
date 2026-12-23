@@ -10,7 +10,9 @@ mod diagnostics;
 mod history_compaction;
 mod messages_media;
 mod public_entry;
+mod reasoning_state;
 mod streaming_state;
+mod structure;
 mod tools;
 
 fn test_cleaner(text: &str) -> String {

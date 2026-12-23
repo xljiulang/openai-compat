@@ -1,4 +1,4 @@
-use crate::CompatError;
+use crate::error::CompatError;
 use serde_json::Value;
 
 /// Kind of tool call represented by a translation event.

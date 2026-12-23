@@ -1224,8 +1224,8 @@ fn sse_renderer_uses_structured_failure_fields() {
 
 #[test]
 fn collector_returns_the_original_structured_failure() {
-    let error = crate::CompatError::new(
-        crate::ErrorKind::Upstream,
+    let error = crate::error::CompatError::new(
+        crate::error::ErrorKind::Upstream,
         "upstream_code",
         "upstream_type",
         "upstream message",

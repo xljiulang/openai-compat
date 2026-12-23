@@ -2,7 +2,7 @@ use super::{
     collect_declared_tools, json, translate_tool_choice, translate_tools, DeclaredTools,
     FeatureDiagnostic, ToolShape, Value,
 };
-use crate::CompatError;
+use crate::error::{CompatError, ErrorKind};
 
 mod compaction;
 pub(super) mod history;
@@ -267,8 +267,8 @@ impl PreparedResponses {
 ///
 /// # Errors
 ///
-/// Returns [`crate::ErrorKind::InvalidInput`] when the request is not a JSON
-/// object, and [`crate::ErrorKind::NameConflict`] when a declared tool name
+/// Returns [`ErrorKind::InvalidInput`] when the request is not a JSON
+/// object, and [`ErrorKind::NameConflict`] when a declared tool name
 /// collides with a reserved name.
 pub fn responses_to_chat(request: &Value, want_stream: bool) -> Result<Value, CompatError> {
     responses_to_chat_with_options(request, want_stream, TranslationOptions::default())
@@ -409,7 +409,7 @@ fn responses_to_chat_with_parts(
             object.remove("parallel_tool_calls");
         }
     }
-    let _ = crate::chat::normalize_roles(&mut chat);
+    let _ = crate::roles::normalize_roles(&mut chat);
     Ok(chat)
 }
 
@@ -461,7 +461,7 @@ fn validate_blocking_diagnostics(diagnostics: &[FeatureDiagnostic]) -> Result<()
         return Ok(());
     };
     Err(CompatError::new(
-        crate::ErrorKind::InvalidInput,
+        ErrorKind::InvalidInput,
         "unsupported_feature",
         "invalid_request_error",
         diagnostic.reason.clone(),
@@ -472,7 +472,7 @@ fn validate_blocking_diagnostics(diagnostics: &[FeatureDiagnostic]) -> Result<()
 fn validate_declared_tools(declared: &DeclaredTools) -> Result<(), CompatError> {
     if let Some(conflict) = declared.reserved_conflicts.first() {
         return Err(CompatError::new(
-            crate::ErrorKind::NameConflict,
+            ErrorKind::NameConflict,
             "tool_name_conflict",
             "invalid_request_error",
             format!("tool name conflicts with a name reserved by openai-compat: {conflict}"),
@@ -505,7 +505,7 @@ fn responses_to_chat_from_declared(
 
 fn invalid_input(message: impl Into<String>) -> CompatError {
     CompatError::new(
-        crate::ErrorKind::InvalidInput,
+        ErrorKind::InvalidInput,
         "invalid_request",
         "invalid_request_error",
         message,

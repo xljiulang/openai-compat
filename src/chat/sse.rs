@@ -1,5 +1,5 @@
 use super::ChatCompletionAccumulator;
-use crate::ChatError;
+use crate::error::CompatError;
 
 /// Processes one complete SSE line.
 ///
@@ -12,7 +12,7 @@ use crate::ChatError;
 pub fn process_sse_line(
     accumulator: &mut ChatCompletionAccumulator,
     line: &[u8],
-) -> Result<(), ChatError> {
+) -> Result<(), CompatError> {
     let line = String::from_utf8_lossy(line);
     let Some(payload) = line.trim_end().strip_prefix("data:") else {
         return Ok(());
