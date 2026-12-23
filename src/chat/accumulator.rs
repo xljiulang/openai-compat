@@ -167,6 +167,9 @@ impl ChatCompletionAccumulator {
                 .and_then(|index| usize::try_from(index).ok())
                 .unwrap_or(0);
             let state = self.choices.entry(index).or_default();
+            if state.finish_reason.is_some() {
+                continue;
+            }
             let delta = choice
                 .get("delta")
                 .or_else(|| choice.get("message"))

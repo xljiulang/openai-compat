@@ -872,7 +872,7 @@ fn stream_completes_tool_calls_before_later_reasoning() {
 }
 
 #[test]
-fn stream_separates_reasoning_after_a_completed_tool_call() {
+fn stream_keeps_interleaved_reasoning_tool_and_message_output() {
     let mut stream = ResponsesStream::new("resp_two_turns".to_string(), "model".to_string());
     let mut events = stream.push(&json!({
         "choices": [{
@@ -889,7 +889,7 @@ fn stream_separates_reasoning_after_a_completed_tool_call() {
                     "function": { "name": "read_file", "arguments": "{}" }
                 }]
             },
-            "finish_reason": "tool_calls"
+            "finish_reason": null
         }]
     })));
     events.extend(stream.push(&json!({
@@ -914,27 +914,11 @@ fn stream_separates_reasoning_after_a_completed_tool_call() {
         .iter()
         .map(|item| item["type"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(
-        kinds,
-        ["reasoning", "function_call", "reasoning", "message"]
-    );
-    assert_eq!(output[0]["summary"][0]["text"], "first thought");
-    assert_eq!(output[2]["summary"][0]["text"], "second thought");
-
-    let names = event_names(&events);
-    let first_done = names
-        .iter()
-        .position(|name| name == "response.output_item.done")
-        .unwrap();
-    let added_positions = names
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| name.as_str() == "response.output_item.added")
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    assert_eq!(added_positions.len(), 4);
-    assert!(added_positions[1] < first_done);
-    assert!(first_done < added_positions[2]);
+    assert_eq!(kinds, ["reasoning", "function_call", "message"]);
+    let reasoning = output[0]["summary"][0]["text"].as_str().unwrap();
+    assert!(reasoning.contains("first thought"));
+    assert!(reasoning.contains("second thought"));
+    assert_eq!(output[1]["name"], "read_file");
 }
 
 #[test]
@@ -2948,4 +2932,95 @@ fn stream_synthesizes_missing_call_ids_without_collisions() {
     let calls = completed["response"]["output"].as_array().unwrap();
     assert_eq!(calls[0]["call_id"], "call_0_2");
     assert_eq!(calls[1]["call_id"], "call_0");
+}
+
+#[test]
+fn finish_reason_blocks_later_content_but_not_usage() {
+    let mut stream = ResponsesStream::new("resp_finish_latch".to_string(), "model".to_string());
+    let first = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "kept" },
+            "finish_reason": "stop"
+        }]
+    }));
+    assert_eq!(
+        named_events(&first, "response.failed"),
+        Vec::<serde_json::Value>::new()
+    );
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": " ignored" },
+            "finish_reason": null
+        }],
+        "usage": { "prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7 }
+    }));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "kept"
+    );
+    assert_eq!(completed["response"]["usage"]["total_tokens"], 7);
+}
+
+#[test]
+fn finish_reason_blocks_late_tool_and_reasoning_output() {
+    let mut stream = ResponsesStream::new("resp_finish_tools".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_done",
+                    "function": { "name": "lookup", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    events.extend(stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "content": "ignored",
+                "reasoning_content": "ignored",
+                "tool_calls": [{
+                    "index": 1,
+                    "id": "call_late",
+                    "function": { "name": "late", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": null
+        }]
+    })));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    let output = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "function_call");
+    assert_eq!(output[0]["call_id"], "call_done");
+}
+
+#[test]
+fn error_after_finish_reason_still_fails_the_response_once() {
+    let mut stream = ResponsesStream::new("resp_finish_error".to_string(), "model".to_string());
+    let first = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "partial" },
+            "finish_reason": "stop"
+        }]
+    }));
+    assert_eq!(
+        named_events(&first, "response.failed"),
+        Vec::<serde_json::Value>::new()
+    );
+    let mut events = stream.push(&json!({
+        "error": { "message": "late failure", "code": "upstream_failed" }
+    }));
+    events.extend(stream.finish());
+
+    let failed = named_events(&events, "response.failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["response"]["error"]["code"], "upstream_failed");
 }

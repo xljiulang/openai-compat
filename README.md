@@ -182,6 +182,9 @@ let terminal = normalizer.finish();
   `multiple_choices_unsupported`。
 - Chat 聚合的 refusal 输出到 `message.refusal`；Responses 流式翻译会发出
   `response.refusal.delta` / `response.refusal.done`。
+- choice 首次给出非空 `finish_reason` 后即结束输出；后续 chunk 只接受
+  metadata、`usage`、错误和收尾，不能继续追加正文、reasoning、refusal 或
+  tool call。
 - `input_image` 同时接受字符串和对象形式的 `image_url`；无法直接表达的
   `file_id` 图片会生成文本占位并在 ignored 诊断中报告。禁用 image URL 能力时，
   普通消息和 tool output 中的图片都会替换为省略占位，不会向不支持图片的上游

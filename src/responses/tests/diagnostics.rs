@@ -390,3 +390,27 @@ fn structured_diagnostics_are_sorted_and_deduplicated_across_tool_carriers() {
         1
     );
 }
+
+#[test]
+fn unknown_text_bearing_content_parts_are_diagnosed() {
+    let request = json!({
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "known input" },
+                { "type": "output_text", "text": "known output" },
+                { "type": "refusal", "refusal": "known refusal", "text": "extra" },
+                { "type": "input_video", "text": "unsupported video text" },
+                { "type": "input_file", "filename": "a.txt", "text": "extra metadata" }
+            ]
+        }]
+    });
+
+    let details = ignored_feature_details(&request);
+    assert!(details.contains(&"content.part:input_video".to_string()));
+    assert!(details.contains(&"content.part:input_file_unsupported".to_string()));
+    assert!(!details.iter().any(|detail| detail.contains("input_text")));
+    assert!(!details.iter().any(|detail| detail.contains("output_text")));
+    assert!(!details.iter().any(|detail| detail.contains("refusal")));
+}

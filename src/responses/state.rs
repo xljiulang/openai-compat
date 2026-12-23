@@ -32,6 +32,7 @@ pub(super) struct StateMachine {
     next_call_key_to_add: usize,
     output: BTreeMap<usize, Value>,
     finish_reason: Option<String>,
+    output_finished: bool,
     usage: Option<Value>,
     choice_index: Option<usize>,
     failure: Option<CompatError>,
@@ -85,6 +86,7 @@ impl StateMachine {
             next_call_key_to_add: 0,
             output: BTreeMap::new(),
             finish_reason: None,
+            output_finished: false,
             usage: None,
             choice_index: None,
             failure: None,
@@ -158,6 +160,9 @@ impl StateMachine {
         }
         if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
             self.usage = Some(usage.clone());
+        }
+        if self.output_finished {
+            return events;
         }
         let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
             return events;
@@ -254,6 +259,7 @@ impl StateMachine {
                     .filter(|reason| !reason.is_empty() && *reason != "null")
                 {
                     self.finish_reason = Some(reason.to_string());
+                    self.output_finished = true;
                 }
             }
             if matches!(

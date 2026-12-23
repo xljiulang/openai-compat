@@ -306,7 +306,10 @@ fn collect_content_parts(
             continue;
         };
         for part in parts {
-            if part.get("text").and_then(Value::as_str).is_some() {
+            if matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("input_text" | "output_text" | "refusal")
+            ) {
                 continue;
             }
             match part.get("type").and_then(Value::as_str) {

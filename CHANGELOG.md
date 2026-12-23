@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Chat and Responses stream translation now stop accepting output deltas for a
+  choice after its first non-empty `finish_reason`, while still accepting
+  usage, metadata and terminal errors.
+- Unknown Responses content parts that happen to carry a `text` field are now
+  diagnosed instead of being silently dropped.
+
 ## [0.5.1] - 2026-12-23
 
 ### Fixed
