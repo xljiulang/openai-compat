@@ -9,6 +9,9 @@ impl StateMachine {
             let calls = std::mem::take(&mut self.calls);
             events.extend(self.finish_calls(calls.into_values()));
         }
+        let output = std::mem::take(&mut self.output)
+            .into_values()
+            .collect::<Vec<_>>();
         let usage = usage_to_responses(self.usage.as_ref());
         let (terminal, emit_usage) = if let Some(failure) = self.failure.take() {
             let response = json!({
@@ -19,7 +22,7 @@ impl StateMachine {
                 "model": self.model,
                 "service_tier": self.service_tier,
                 "system_fingerprint": self.system_fingerprint,
-                "output": self.output,
+                "output": output,
                 "error": null
             });
             (
@@ -41,7 +44,7 @@ impl StateMachine {
                         "model": self.model,
                         "service_tier": self.service_tier,
                         "system_fingerprint": self.system_fingerprint,
-                        "output": self.output,
+                        "output": output,
                         "error": null,
                         "incomplete_details": { "reason": reason.clone() },
                         "usage": usage
@@ -61,7 +64,7 @@ impl StateMachine {
                         "model": self.model,
                         "service_tier": self.service_tier,
                         "system_fingerprint": self.system_fingerprint,
-                        "output": self.output,
+                        "output": output,
                         "error": null,
                         "usage": usage
                     }),

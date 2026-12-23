@@ -2,6 +2,15 @@ use super::*;
 use crate::reasoning::reasoning_text;
 
 #[test]
+fn usage_total_saturates_instead_of_overflowing() {
+    let usage = usage_to_responses(Some(&json!({
+        "prompt_tokens": u64::MAX,
+        "completion_tokens": 1
+    })));
+    assert_eq!(usage["total_tokens"], u64::MAX);
+}
+
+#[test]
 fn null_include_usage_is_filled_in() {
     let request = json!({
         "model": "model",

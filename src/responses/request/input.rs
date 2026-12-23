@@ -36,6 +36,23 @@ pub(super) fn translate_input_items(
     let mut reasoning_state: Option<ReasoningState> = None;
     let mut media: Vec<Value> = Vec::new();
     let mut known_call_ids = HashSet::new();
+    let mut used_call_ids = items
+        .iter()
+        .filter_map(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("function_call" | "custom_tool_call" | "tool_search_call")
+            )
+            .then(|| {
+                item.get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|call_id| !call_id.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten()
+        })
+        .collect::<HashSet<_>>();
     let mut orphan_outputs = Vec::new();
     for item in items {
         let Some(object) = item.as_object() else {
@@ -121,7 +138,10 @@ pub(super) fn translate_input_items(
                     .and_then(Value::as_str)
                     .filter(|call_id| !call_id.is_empty())
                     .map_or_else(
-                        || format!("call_local_{}", known_call_ids.len() + 1),
+                        || {
+                            let base = format!("call_local_{}", known_call_ids.len() + 1);
+                            crate::unique_identifier(&base, &mut used_call_ids)
+                        },
                         str::to_string,
                     );
                 known_call_ids.insert(call_id.clone());

@@ -191,3 +191,27 @@ fn reasoning_state_is_accounted_by_stream_budget() {
         "response_too_large"
     );
 }
+
+#[test]
+fn chat_request_removes_invalid_reasoning_state_extension() {
+    let request = json!({
+        "model": "model",
+        "stream": true,
+        "messages": [{
+            "role": "assistant",
+            "content": "visible",
+            STATE_FIELD: {
+                "version": 99,
+                "profile": "chat_reasoning_fields",
+                "data": { "signature": "must-not-leak" }
+            }
+        }]
+    });
+    let input = serde_json::to_vec(&request).unwrap();
+    let prepared = crate::chat::prepare_chat_request(&input);
+    let rewritten: Value = serde_json::from_slice(&prepared.rewritten_body().unwrap()).unwrap();
+
+    assert!(rewritten["messages"][0].get(STATE_FIELD).is_none());
+    assert_eq!(rewritten["messages"][0]["content"], "visible");
+    assert!(!rewritten.to_string().contains("must-not-leak"));
+}

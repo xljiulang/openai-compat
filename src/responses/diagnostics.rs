@@ -4,6 +4,7 @@
 //! projections, validation and host logging all consume the same structured
 //! decisions.
 
+use super::media::contains_unsupported_tool_image;
 use super::request::text::text_format_kind;
 use super::request::{is_compaction_turn, is_handled_input_type};
 use super::tools::ToolNote;
@@ -102,6 +103,7 @@ pub(super) fn feature_diagnostics_from_declared(
     collect_request_fields(request, &mut diagnostics);
     collect_input_items(request, &mut diagnostics, options);
     collect_content_parts(request, &mut diagnostics, options);
+    collect_tool_output_images(request, &mut diagnostics, options);
     collect_tool_notes(declared, &mut diagnostics);
     collect_text_format(request, &mut diagnostics);
     if is_compaction_turn(request) && request.get("tools").is_some() {
@@ -117,6 +119,29 @@ pub(super) fn feature_diagnostics_from_declared(
         diagnostics.push(diagnostic);
     }
     normalize_diagnostics(diagnostics)
+}
+
+fn collect_tool_output_images(
+    request: &Value,
+    diagnostics: &mut Vec<FeatureDiagnostic>,
+    options: TranslationOptions,
+) {
+    let Some(items) = request.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    if items.iter().any(|item| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("function_call_output" | "custom_tool_call_output")
+        ) && item
+            .get("output")
+            .is_some_and(|output| contains_unsupported_tool_image(output, options, 0))
+    }) {
+        diagnostics.push(media_degraded(
+            "input_image_url_unsupported",
+            "tool.output:input_image_url_unsupported",
+        ));
+    }
 }
 
 pub(super) fn ignored_feature_details_from_diagnostics(

@@ -38,7 +38,7 @@ OpenAI，也不是官方项目，不包含任何网关、服务端或产品逻�
 
 ```toml
 [dependencies]
-openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.5.0" }
+openai-compat = { git = "https://github.com/xljiulang/openai-compat.git", tag = "v0.5.1" }
 ```
 
 需要跟随最新开发状态时可改用 `branch = "main"`；正式使用请固定 tag。
@@ -169,8 +169,9 @@ let terminal = normalizer.finish();
 - 聚合器默认上限为 `DEFAULT_MAX_RESPONSE_BYTES`（64 MiB），可用
   `ChatCompletionAccumulator::new(max_bytes)` 覆盖。
 - `ResponsesStream` 有同样的默认上限，可用 `.with_max_bytes(..)` 链式调整；
-  预算覆盖正文、reasoning 及其待处理缓冲、tool call 元数据、`extra_content`
-  与 refusal 文本；超限时以 `response_too_large` 失败，而不是静默截断。
+  预算覆盖流入 inline-think 缓冲的原始内容、正文、reasoning 及其待处理缓冲、
+  tool call 元数据、`extra_content` 与 refusal 文本；超限时以
+  `response_too_large` 失败，而不是静默截断。
 - 请求体不是合法 JSON 对象时不重写、不报错，原样透传，交由上游判断。
 - 工具名超过 Chat 的 64 字节限制时按命名空间扁平化；与保留名冲突时返回
   `NameConflict`，不会静默覆盖。
@@ -182,9 +183,11 @@ let terminal = normalizer.finish();
 - Chat 聚合的 refusal 输出到 `message.refusal`；Responses 流式翻译会发出
   `response.refusal.delta` / `response.refusal.done`。
 - `input_image` 同时接受字符串和对象形式的 `image_url`；无法直接表达的
-  `file_id` 图片会生成文本占位并在 ignored 诊断中报告。
-- 工具调用缺函数名会返回 `Upstream`；缺 `call_id` 时按顺序合成
-  `call_<index>`。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
+  `file_id` 图片会生成文本占位并在 ignored 诊断中报告。禁用 image URL 能力时，
+  普通消息和 tool output 中的图片都会替换为省略占位，不会向不支持图片的上游
+  发送 `image_url`。
+- 工具调用缺函数名会返回 `Upstream`；缺 `call_id` 时合成不会与已有 ID 冲突的
+  稳定标识。`tool_search` 的裸字符串参数在流式与非流式路径都会转换为
   `{"query": ...}`。
 - reasoning output item 可以携带不透明的
   `openai_compat_reasoning_state` 扩展字段，用于在兼容上游之间保留

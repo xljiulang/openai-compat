@@ -2,7 +2,7 @@ use crate::error::normalize_chat_error;
 use crate::error::{CompatError, ErrorKind};
 use crate::reasoning::{reasoning_text, ReasoningState, REASONING_STATE_FIELD};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 struct AggregateToolCall {
@@ -67,7 +67,8 @@ impl ChatCompletionAccumulator {
         }
     }
 
-    /// Consumes one SSE data payload, including `[DONE]`.
+    /// Consumes one SSE data payload, including `[DONE]`. Payloads observed after
+    /// `[DONE]` are ignored without changing the accumulated completion.
     ///
     /// # Errors
     ///
@@ -80,6 +81,9 @@ impl ChatCompletionAccumulator {
     // scatter aggregate state updates that must stay atomic per chunk.
     #[allow(clippy::too_many_lines)]
     pub fn push_data(&mut self, payload: &str) -> Result<(), CompatError> {
+        if self.saw_done {
+            return Ok(());
+        }
         if self.max_bytes == 0 {
             return Err(limit_exceeded());
         }
@@ -324,7 +328,13 @@ impl ChatCompletionAccumulator {
                 }
                 if !choice.tool_calls.is_empty() {
                     let mut calls = Vec::with_capacity(choice.tool_calls.len());
-                    for tool in choice.tool_calls.into_values() {
+                    let mut used_call_ids = choice
+                        .tool_calls
+                        .values()
+                        .map(|tool| tool.id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect::<HashSet<_>>();
+                    for (tool_index, tool) in choice.tool_calls {
                         if tool.name.is_empty() {
                             return Err(CompatError::new(
                                 ErrorKind::Upstream,
@@ -348,8 +358,14 @@ impl ChatCompletionAccumulator {
                             }
                             tool.arguments
                         };
+                        let id = if tool.id.is_empty() {
+                            let base = format!("call_{tool_index}");
+                            crate::unique_identifier(&base, &mut used_call_ids)
+                        } else {
+                            tool.id
+                        };
                         calls.push(json!({
-                            "id": tool.id,
+                            "id": id,
                             "type": if tool.kind.is_empty() { "function" } else { tool.kind.as_str() },
                             "function": {"name": tool.name, "arguments": arguments}
                         }));

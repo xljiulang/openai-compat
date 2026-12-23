@@ -97,35 +97,28 @@ pub(super) fn message_content(item: &Value, options: TranslationOptions) -> Valu
         };
         parts
     };
-    let has_non_text = parts.iter().any(|part| {
+    let had_media = parts.iter().any(|part| {
         matches!(
             part.get("type").and_then(Value::as_str),
             Some("input_image" | "input_file" | "input_audio")
         )
     });
-    if !has_non_text {
-        return Value::String(
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
-        );
-    }
     let content: Vec<Value> = parts
         .iter()
         .filter_map(|part| chat_content_part(part, options))
         .collect();
-    if content
-        .iter()
-        .all(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+    if content.is_empty()
+        || content
+            .iter()
+            .all(|part| part.get("type").and_then(Value::as_str) == Some("text"))
     {
+        let separator = if had_media { "\n" } else { "" };
         Value::String(
             content
                 .iter()
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
-                .join("\n"),
+                .join(separator),
         )
     } else {
         Value::Array(content)

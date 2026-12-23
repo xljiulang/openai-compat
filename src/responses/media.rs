@@ -13,6 +13,8 @@ use super::{json, TranslationOptions, Value};
 /// Placeholder replacing an image that was moved out of a tool result.
 pub(super) const TOOL_MEDIA_MOVED: &str =
     "Tool output media was moved to the following user message by openai-compat.";
+const TOOL_IMAGE_OMITTED: &str =
+    "[image input omitted: upstream model does not support image URL input]";
 
 /// Data URLs shorter than this stay inline; they are almost certainly icons or
 /// sample values rather than an image the model needs to look at.
@@ -36,14 +38,17 @@ pub(super) fn extract_tool_output_media(
     }
     let mut owned = output.clone();
     let mut parts = Vec::new();
-    if strip_media(&mut owned, &mut parts, 0, options) == 0 {
+    let outcome = strip_media(&mut owned, &mut parts, 0, options);
+    if outcome.rewrites == 0 {
         return None;
     }
-    media.push(json!({
-        "type": "text",
-        "text": format!("[media output of tool call {call_id}]")
-    }));
-    media.extend(parts);
+    if outcome.queued > 0 {
+        media.push(json!({
+            "type": "text",
+            "text": format!("[media output of tool call {call_id}]")
+        }));
+        media.extend(parts);
+    }
     Some(value_to_text(&owned))
 }
 
@@ -93,38 +98,70 @@ fn strip_media(
     parts: &mut Vec<Value>,
     depth: usize,
     options: TranslationOptions,
-) -> usize {
+) -> StripOutcome {
     if depth > MAX_MEDIA_DEPTH {
-        return 0;
+        return StripOutcome::default();
     }
     let current = std::mem::replace(value, Value::Null);
-    let (rewritten, extracted) = match current {
+    let (rewritten, outcome) = match current {
         Value::String(text) => strip_media_string(&text, parts, depth, options),
         Value::Array(mut items) => {
-            let mut extracted = 0;
+            let mut outcome = StripOutcome::default();
             for item in &mut items {
-                extracted += strip_media(item, parts, depth + 1, options);
+                outcome = outcome.plus(strip_media(item, parts, depth + 1, options));
             }
-            (Value::Array(items), extracted)
+            (Value::Array(items), outcome)
         }
         Value::Object(mut object) => {
             if let Some(part) = chat_media_part(&object, options) {
-                parts.push(part);
-                (json!({ "type": "text", "text": TOOL_MEDIA_MOVED }), 1)
+                match part {
+                    ToolMediaPart::Forward(part) => {
+                        parts.push(part);
+                        (
+                            json!({ "type": "text", "text": TOOL_MEDIA_MOVED }),
+                            StripOutcome {
+                                rewrites: 1,
+                                queued: 1,
+                            },
+                        )
+                    }
+                    ToolMediaPart::Omit(text) => (
+                        Value::String(text),
+                        StripOutcome {
+                            rewrites: 1,
+                            queued: 0,
+                        },
+                    ),
+                }
             } else {
                 // Only `content` is traversed: an unrelated business payload
                 // may legitimately contain an `image_url` field.
-                let extracted = match object.get_mut("content") {
+                let outcome = match object.get_mut("content") {
                     Some(content) => strip_media(content, parts, depth + 1, options),
-                    None => 0,
+                    None => StripOutcome::default(),
                 };
-                (Value::Object(object), extracted)
+                (Value::Object(object), outcome)
             }
         }
-        other => (other, 0),
+        other => (other, StripOutcome::default()),
     };
     *value = rewritten;
-    extracted
+    outcome
+}
+
+#[derive(Clone, Copy, Default)]
+struct StripOutcome {
+    rewrites: usize,
+    queued: usize,
+}
+
+impl StripOutcome {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            rewrites: self.rewrites.saturating_add(other.rewrites),
+            queued: self.queued.saturating_add(other.queued),
+        }
+    }
 }
 
 fn strip_media_string(
@@ -132,21 +169,37 @@ fn strip_media_string(
     parts: &mut Vec<Value>,
     depth: usize,
     options: TranslationOptions,
-) -> (Value, usize) {
+) -> (Value, StripOutcome) {
     if let Some(part) = data_url_image(text) {
-        parts.push(part);
-        return (Value::String(TOOL_MEDIA_MOVED.to_string()), 1);
+        return if options.media_capabilities().supports_image_url() {
+            parts.push(part);
+            (
+                Value::String(TOOL_MEDIA_MOVED.to_string()),
+                StripOutcome {
+                    rewrites: 1,
+                    queued: 1,
+                },
+            )
+        } else {
+            (
+                Value::String(TOOL_IMAGE_OMITTED.to_string()),
+                StripOutcome {
+                    rewrites: 1,
+                    queued: 0,
+                },
+            )
+        };
     }
     let trimmed = text.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
-            let extracted = strip_media(&mut parsed, parts, depth + 1, options);
-            if extracted > 0 {
-                return (Value::String(parsed.to_string()), extracted);
+            let outcome = strip_media(&mut parsed, parts, depth + 1, options);
+            if outcome.rewrites > 0 {
+                return (Value::String(parsed.to_string()), outcome);
             }
         }
     }
-    (Value::String(text.to_string()), 0)
+    (Value::String(text.to_string()), StripOutcome::default())
 }
 
 fn data_url_image(text: &str) -> Option<Value> {
@@ -160,16 +213,80 @@ fn data_url_image(text: &str) -> Option<Value> {
     Some(json!({ "type": "image_url", "image_url": { "url": url } }))
 }
 
+enum ToolMediaPart {
+    Forward(Value),
+    Omit(String),
+}
+
 fn chat_media_part(
     object: &serde_json::Map<String, Value>,
     options: TranslationOptions,
-) -> Option<Value> {
+) -> Option<ToolMediaPart> {
     match object.get("type").and_then(Value::as_str) {
-        Some("input_image" | "image_url") => object.get("image_url").and_then(image_url_part),
+        Some("input_image" | "image_url") => {
+            object
+                .get("image_url")
+                .and_then(image_url_part)
+                .map(|image| {
+                    if options.media_capabilities().supports_image_url() {
+                        ToolMediaPart::Forward(image)
+                    } else {
+                        ToolMediaPart::Omit(TOOL_IMAGE_OMITTED.to_string())
+                    }
+                })
+        }
         Some("input_file" | "input_audio") => {
-            super::request::message::chat_content_part(&Value::Object(object.clone()), options)
+            let part = super::request::message::chat_content_part(
+                &Value::Object(object.clone()),
+                options,
+            )?;
+            if part.get("type").and_then(Value::as_str) == Some("text") {
+                Some(ToolMediaPart::Omit(
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or(TOOL_IMAGE_OMITTED)
+                        .to_string(),
+                ))
+            } else {
+                Some(ToolMediaPart::Forward(part))
+            }
         }
         _ => None,
+    }
+}
+
+pub(super) fn contains_unsupported_tool_image(
+    value: &Value,
+    options: TranslationOptions,
+    depth: usize,
+) -> bool {
+    if depth > MAX_MEDIA_DEPTH || options.media_capabilities().supports_image_url() {
+        return false;
+    }
+    match value {
+        Value::String(text) => {
+            if data_url_image(text).is_some() {
+                return true;
+            }
+            let trimmed = text.trim();
+            (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && serde_json::from_str::<Value>(trimmed).is_ok_and(|parsed| {
+                    contains_unsupported_tool_image(&parsed, options, depth + 1)
+                })
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_unsupported_tool_image(item, options, depth + 1)),
+        Value::Object(object) => {
+            (matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("input_image" | "image_url")
+            ) && object.get("image_url").and_then(image_url_part).is_some())
+                || object.get("content").is_some_and(|content| {
+                    contains_unsupported_tool_image(content, options, depth + 1)
+                })
+        }
+        _ => false,
     }
 }
 

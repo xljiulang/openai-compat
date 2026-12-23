@@ -30,7 +30,7 @@ pub(super) struct StateMachine {
     calls: BTreeMap<usize, CallTrack>,
     completed_call_ids: HashSet<String>,
     next_call_key_to_add: usize,
-    output: Vec<Value>,
+    output: BTreeMap<usize, Value>,
     finish_reason: Option<String>,
     usage: Option<Value>,
     choice_index: Option<usize>,
@@ -83,7 +83,7 @@ impl StateMachine {
             calls: BTreeMap::new(),
             completed_call_ids: HashSet::new(),
             next_call_key_to_add: 0,
-            output: Vec::new(),
+            output: BTreeMap::new(),
             finish_reason: None,
             usage: None,
             choice_index: None,
@@ -98,11 +98,12 @@ impl StateMachine {
     /// Caps how much translated output the stream keeps in memory.
     ///
     /// The cap covers text, its pending leading whitespace, reasoning and its
-    /// pending buffer, refusal text, tool-call metadata and `extra_content`
-    /// retained while the response streams. Once it is breached the response
-    /// fails with `response_too_large`, because a streaming translation cannot
-    /// report the output it refused to hold. A cap of `0` rejects any retained
-    /// output. It composes with any constructor, for example
+    /// pending buffer, raw content held by the inline-think splitter, refusal
+    /// text, tool-call metadata and `extra_content` retained while the response
+    /// streams. Once it is breached the response fails with `response_too_large`,
+    /// because a streaming translation cannot report the output it refused to
+    /// hold. A cap of `0` rejects any retained output. It composes with any
+    /// constructor, for example
     /// `ResponsesStream::with_shape(..).with_max_bytes(1024 * 1024)`.
     #[must_use]
     pub(super) fn with_max_bytes(mut self, max_bytes: usize) -> Self {
@@ -288,6 +289,13 @@ impl StateMachine {
         self.reasoning_pending.clear();
         events.extend(self.finish_message());
         events.extend(self.flush_ready_calls());
+        let mut used_call_ids = self.completed_call_ids.clone();
+        used_call_ids.extend(
+            self.calls
+                .values()
+                .map(|call| call.call_id.clone())
+                .filter(|call_id| !call_id.is_empty()),
+        );
         for key in self.calls.keys().copied().collect::<Vec<_>>() {
             let (added, missing_name) = self.calls.get(&key).map_or((true, true), |call| {
                 (call.added, call.display_name.is_empty())
@@ -296,10 +304,12 @@ impl StateMachine {
                 continue;
             }
             if self.calls[&key].call_id.is_empty() {
+                let base = format!("call_{key}");
+                let call_id = crate::unique_identifier(&base, &mut used_call_ids);
                 self.calls
                     .get_mut(&key)
                     .expect("call key came from self.calls")
-                    .call_id = format!("call_{key}");
+                    .call_id = call_id;
             }
             events.extend(self.add_call_events(key));
         }
@@ -363,6 +373,11 @@ impl StateMachine {
     }
 
     fn inline_content_delta(&mut self, delta: &str) -> Vec<TranslationEvent> {
+        self.account(delta.len());
+        if self.exceeded_limit() {
+            self.inline_think.clear();
+            return Vec::new();
+        }
         let (thinking, text) = self.inline_think.push(delta);
         self.emit_inline_think_parts(thinking, text)
     }
@@ -379,10 +394,10 @@ impl StateMachine {
     ) -> Vec<TranslationEvent> {
         let mut events = Vec::new();
         if let Some(thinking) = thinking {
-            events.extend(self.reasoning_delta(&thinking));
+            events.extend(self.reasoning_delta_prepaid(&thinking));
         }
         if let Some(text) = text {
-            events.extend(self.text_delta(&text));
+            events.extend(self.text_delta_prepaid(&text));
         }
         events
     }

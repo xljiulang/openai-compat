@@ -346,3 +346,53 @@ fn aggregation_keeps_interleaved_multiple_choices_stable() {
     assert_eq!(result["choices"][1]["message"]["content"], "second choice");
     assert_eq!(result["usage"]["total_tokens"], 2);
 }
+
+#[test]
+fn aggregation_ignores_payloads_after_done() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"content":"kept"},"finish_reason":"stop"}],"usage":{"total_tokens":1}}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"content":" dropped"},"finish_reason":"stop"}],"usage":{"total_tokens":99}}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, br#"data: {"error":{"message":"late"}}"#).unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "kept");
+    assert_eq!(result["usage"]["total_tokens"], 1);
+}
+
+#[test]
+fn aggregation_synthesizes_missing_call_ids_without_collisions() {
+    let mut accumulator = ChatCompletionAccumulator::default();
+    process_sse_line(
+        &mut accumulator,
+        br#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"missing","arguments":"{}"}},{"index":1,"id":"call_0","function":{"name":"explicit","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+    )
+    .unwrap();
+    process_sse_line(&mut accumulator, b"data: [DONE]").unwrap();
+
+    let result = accumulator.finish("model").unwrap();
+    let calls = result["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(calls[0]["id"], "call_0_2");
+    assert_eq!(calls[1]["id"], "call_0");
+}
+
+#[test]
+fn force_stream_leaves_invalid_json_and_trailing_garbage_unchanged() {
+    for input in [
+        &b"{\"stream\":false} trailing"[..],
+        &b"[{\"stream\":false}]"[..],
+        &b"\"stream\""[..],
+    ] {
+        assert_eq!(&force_top_level_stream_true(input)[..], input);
+    }
+}

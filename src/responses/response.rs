@@ -144,8 +144,8 @@ pub fn usage_to_responses(usage: Option<&Value>) -> Value {
     };
     let input_tokens = first_number(usage, &["prompt_tokens", "input_tokens"]).unwrap_or(0);
     let output_tokens = first_number(usage, &["completion_tokens", "output_tokens"]).unwrap_or(0);
-    let total_tokens =
-        first_number(usage, &["total_tokens"]).unwrap_or(input_tokens + output_tokens);
+    let total_tokens = first_number(usage, &["total_tokens"])
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     let direct_cache_read =
         number(usage.get("cache_read_input_tokens")).filter(|tokens| *tokens > 0);
     let cached_tokens = direct_cache_read

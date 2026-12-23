@@ -100,7 +100,7 @@ impl StateMachine {
         if let Some(state) = self.reasoning_state.take() {
             item[REASONING_STATE_FIELD] = state.to_extension();
         }
-        self.output.push(item.clone());
+        self.output.insert(track.index, item.clone());
         events.push(TranslationEvent::ReasoningCompleted {
             output_index: track.index,
             item,
@@ -113,6 +113,10 @@ impl StateMachine {
         if self.exceeded_limit() {
             return Vec::new();
         }
+        self.reasoning_delta_prepaid(delta)
+    }
+
+    pub(super) fn reasoning_delta_prepaid(&mut self, delta: &str) -> Vec<TranslationEvent> {
         let mut events = self.reasoning_start();
         let track = self
             .reasoning
@@ -250,13 +254,13 @@ impl StateMachine {
         (item_id, output_index, content_index)
     }
 
-    pub(super) fn text_delta(&mut self, delta: &str) -> Vec<TranslationEvent> {
+    pub(super) fn text_delta_prepaid(&mut self, delta: &str) -> Vec<TranslationEvent> {
         let cleaned = clean_text(self.cleaner.as_ref(), delta);
         if cleaned.is_empty() {
             return Vec::new();
         }
-        let delta = cleaned.as_ref();
-        self.account(delta.len());
+        let cleaned = cleaned.as_ref();
+        self.account(cleaned.len().saturating_sub(delta.len()));
         if self.exceeded_limit() {
             return Vec::new();
         }
@@ -267,14 +271,14 @@ impl StateMachine {
                 .any(|part| part.kind == MessagePartKind::Text)
         });
         if !has_text {
-            self.text_pending.push_str(delta);
+            self.text_pending.push_str(cleaned);
             if self.text_pending.trim().is_empty() {
                 return Vec::new();
             }
             let pending = std::mem::take(&mut self.text_pending);
             return self.append_message_part(MessagePartKind::Text, pending);
         }
-        self.append_message_part(MessagePartKind::Text, delta.to_string())
+        self.append_message_part(MessagePartKind::Text, cleaned.to_string())
     }
 
     pub(super) fn refusal_delta(&mut self, delta: &str) -> Vec<TranslationEvent> {
@@ -346,7 +350,7 @@ impl StateMachine {
             "status": "completed",
             "content": content
         });
-        self.output.push(item.clone());
+        self.output.insert(message.index, item.clone());
         vec![TranslationEvent::MessageCompleted {
             output_index: message.index,
             item,

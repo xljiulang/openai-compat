@@ -2854,3 +2854,98 @@ fn non_stream_cleaner_changes_only_text_outputs() {
     assert_eq!(response["output"][1]["name"], "secret_tool");
     assert_eq!(response["output"][1]["arguments"], "{\"value\":\"secret\"}");
 }
+
+#[test]
+fn stream_budget_charges_whitespace_held_by_inline_think_before_output() {
+    let mut stream = ResponsesStream::new("resp_inline_budget".to_string(), "model".to_string())
+        .with_max_bytes(4);
+    let events = stream.push(&json!({
+        "choices": [{ "delta": { "content": "     " }, "finish_reason": null }]
+    }));
+    let failed = terminal_response(&events, "response.failed");
+    assert_eq!(failed["response"]["error"]["code"], "response_too_large");
+    assert_eq!(stream.finish(), Vec::<bytes::Bytes>::new());
+}
+
+#[test]
+fn stream_budget_charges_reasoning_separator_holdback() {
+    let mut stream =
+        ResponsesStream::new("resp_reasoning_holdback".to_string(), "model".to_string())
+            .with_max_bytes(20);
+    let first = stream.push(&json!({
+        "choices": [{ "delta": { "content": "<think>ok" }, "finish_reason": null }]
+    }));
+    assert_eq!(
+        named_events(&first, "response.failed"),
+        Vec::<serde_json::Value>::new()
+    );
+    let events = stream.push(&json!({
+        "choices": [{ "delta": { "content": "\r\n\r\n\r\n\r\n\r\n\r\n" }, "finish_reason": null }]
+    }));
+    assert_eq!(
+        named_events(&events, "response.failed")[0]["response"]["error"]["code"],
+        "response_too_large"
+    );
+}
+
+#[test]
+fn final_output_is_sorted_by_output_index() {
+    let mut stream = ResponsesStream::new("resp_output_order".to_string(), "model".to_string());
+    let first = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_first",
+                    "function": { "name": "lookup", "arguments": "{}" }
+                }]
+            },
+            "finish_reason": null
+        }]
+    }));
+    assert_eq!(
+        named_events(&first, "response.failed"),
+        Vec::<serde_json::Value>::new()
+    );
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": { "content": "after tool" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    let output = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(output[0]["type"], "function_call");
+    assert_eq!(output[1]["type"], "message");
+}
+
+#[test]
+fn stream_synthesizes_missing_call_ids_without_collisions() {
+    let mut stream = ResponsesStream::new("resp_call_ids".to_string(), "model".to_string());
+    let mut events = stream.push(&json!({
+        "choices": [{
+            "delta": {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "function": { "name": "missing", "arguments": "{}" }
+                    },
+                    {
+                        "index": 1,
+                        "id": "call_0",
+                        "function": { "name": "explicit", "arguments": "{}" }
+                    }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    }));
+    events.extend(stream.finish());
+
+    let completed = terminal_response(&events, "response.completed");
+    let calls = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(calls[0]["call_id"], "call_0_2");
+    assert_eq!(calls[1]["call_id"], "call_0");
+}

@@ -111,7 +111,7 @@ impl StateMachine {
                     "name": call.display_name,
                     "input": input
                 });
-                self.output.push(item.clone());
+                self.output.insert(call.output_index, item.clone());
                 events.push(TranslationEvent::ToolCallCompleted {
                     output_index: call.output_index,
                     item,
@@ -126,7 +126,7 @@ impl StateMachine {
                     "execution": "client",
                     "arguments": arguments
                 });
-                self.output.push(item.clone());
+                self.output.insert(call.output_index, item.clone());
                 events.push(TranslationEvent::ToolCallCompleted {
                     output_index: call.output_index,
                     item,
@@ -166,7 +166,7 @@ impl StateMachine {
                 if let Some(extra_content) = call.extra_content {
                     item["extra_content"] = extra_content;
                 }
-                self.output.push(item.clone());
+                self.output.insert(call.output_index, item.clone());
                 events.push(TranslationEvent::ToolCallCompleted {
                     output_index: call.output_index,
                     item,

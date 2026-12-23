@@ -163,4 +163,10 @@ impl InlineThinkSplitter {
             (None, (!buffered.is_empty()).then_some(buffered))
         }
     }
+
+    pub(super) fn clear(&mut self) {
+        self.buffer.clear();
+        self.mode = InlineThinkMode::Text;
+        self.strip_separator = false;
+    }
 }

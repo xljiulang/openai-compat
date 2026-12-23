@@ -86,12 +86,13 @@
 //!
 //! # Usage accounting
 //!
-//! A streaming Responses request always declares `stream_options.include_usage`
+//! By default, a streaming Responses request declares `stream_options.include_usage`
 //! for the upstream, because usage is part of the Responses payload the client
 //! expects and Chat only reports it on request. A caller-supplied value is kept
 //! as-is; only a missing or null `include_usage` is filled in. Upstream usage is
 //! mapped when present; when the upstream still omits it, Responses reports
-//! zeroes rather than dropping the field.
+//! zeroes rather than dropping the field. [`responses::TranslationOptions`] can
+//! disable this injection when the caller manages `stream_options` itself.
 
 #![deny(missing_docs)]
 
@@ -112,5 +113,24 @@ pub(crate) fn has_legacy_function_call(value: &serde_json::Value) -> bool {
         })
 }
 
-/// Default limit for a complete non-streaming response body.
+pub(crate) fn unique_identifier(
+    base: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    if !used.contains(base) {
+        used.insert(base.to_string());
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Default byte limit for aggregated Chat responses and translated Responses.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;

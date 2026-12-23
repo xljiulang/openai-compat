@@ -680,3 +680,55 @@ fn canonicalizes_valid_function_arguments_in_history() {
         "{\"a\":[3,{\"x\":1,\"y\":2}],\"b\":{\"a\":1,\"z\":2}}"
     );
 }
+
+#[test]
+fn preserves_refusal_content_in_assistant_history() {
+    let request = json!({
+        "model": "model",
+        "input": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "refusal", "refusal": "blocked" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    { "type": "output_text", "text": "before " },
+                    { "type": "refusal", "refusal": "after" }
+                ]
+            }
+        ]
+    });
+
+    let chat = responses_to_chat(&request, false).unwrap();
+    assert_eq!(chat["messages"][0]["content"], "blocked");
+    assert_eq!(chat["messages"][1]["content"], "before after");
+}
+
+#[test]
+fn synthesized_history_call_ids_do_not_collide_with_explicit_ids() {
+    let request = json!({
+        "model": "model",
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_local_2",
+                "name": "first",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call",
+                "name": "second",
+                "arguments": "{}"
+            }
+        ]
+    });
+
+    let chat = responses_to_chat(&request, false).unwrap();
+    let calls = chat["messages"][0]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls[0]["id"], "call_local_2");
+    assert_eq!(calls[1]["id"], "call_local_2_2");
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+}

@@ -1,5 +1,24 @@
 use super::*;
 
+fn tool_output_request(output: &Value) -> Value {
+    json!({
+        "model": "model",
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_media",
+                "name": "read",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_media",
+                "output": output
+            }
+        ]
+    })
+}
+
 #[test]
 fn multimodal_system_content_and_input_image_objects_survive_translation() {
     let request = json!({
@@ -57,6 +76,47 @@ fn image_file_id_is_never_forwarded_as_a_chat_url() {
     assert!(prepared.diagnostics().iter().any(|diagnostic| {
         diagnostic.feature == "media:image_file_id"
             && diagnostic.disposition == FeatureDisposition::Degraded
+    }));
+}
+
+#[test]
+fn disabled_image_capability_omits_tool_output_object_images() {
+    let request = tool_output_request(&json!([{
+        "type": "input_image",
+        "image_url": { "url": "https://example.test/tool.png" }
+    }]));
+    let options = TranslationOptions::default()
+        .with_media_capabilities(MediaCapabilities::default().with_image_url(false));
+
+    let prepared = prepare_responses(&request, false, options).unwrap();
+    let serialized = prepared.chat().to_string();
+    assert!(!serialized.contains("image_url"));
+    assert!(!serialized.contains("https://example.test/tool.png"));
+    assert!(serialized.contains("image input omitted"));
+    assert!(prepared
+        .chat()
+        .pointer("/messages/1/tool_call_id")
+        .is_some());
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:image_url"
+            && diagnostic.reason == "tool.output:input_image_url_unsupported"
+    }));
+}
+
+#[test]
+fn disabled_image_capability_omits_tool_output_data_urls() {
+    let data_url = format!("data:image/png;base64,{}", "A".repeat(8 * 1024));
+    let request = tool_output_request(&Value::String(data_url));
+    let options = TranslationOptions::default()
+        .with_media_capabilities(MediaCapabilities::default().with_image_url(false));
+
+    let prepared = prepare_responses(&request, false, options).unwrap();
+    let serialized = prepared.chat().to_string();
+    assert!(!serialized.contains("data:image"));
+    assert!(serialized.contains("image input omitted"));
+    assert!(prepared.diagnostics().iter().any(|diagnostic| {
+        diagnostic.feature == "media:image_url"
+            && diagnostic.reason == "tool.output:input_image_url_unsupported"
     }));
 }
 

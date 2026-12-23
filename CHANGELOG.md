@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-23
+
+### Fixed
+
+- `ResponsesStream` now charges inline-think buffering against its byte limit
+  immediately, closing a memory-bound bypass through held whitespace and
+  reasoning separators.
+- Final Responses output items are ordered by their assigned `output_index`
+  even when messages, reasoning and tool calls complete in a different order.
+- Disabled image capabilities now also apply to images in tool output, including
+  embedded data URLs, and produce a structured degradation diagnostic.
+- Assistant-history refusal content is preserved instead of being dropped.
+- Synthetic tool-call IDs for Chat aggregation, Responses streaming and request
+  history no longer collide with explicit IDs; Chat aggregation no longer emits
+  empty IDs.
+- `ChatCompletionAccumulator` ignores every payload after `[DONE]`.
+- Invalid or incompatible `openai_compat_reasoning_state` fields are removed
+  before a Chat request is forwarded upstream.
+- Usage totals saturate rather than overflowing, and
+  `force_top_level_stream_true` leaves invalid JSON unchanged.
+
 ## [0.5.0] - 2026-12-23
 
 ### Changed

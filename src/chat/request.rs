@@ -165,7 +165,7 @@ fn prepare_chat_request_inner(
         if caller_changed || role_changes.changed() || reasoning_changed {
             Some(encode_chat(&value))
         } else {
-            Some(force_top_level_stream_true(bytes))
+            Some(force_top_level_stream_true_valid_object(bytes))
         }
     } else {
         None
@@ -192,10 +192,9 @@ fn restore_reasoning_state(value: &mut Value) -> bool {
         let Some(extension) = message.get(REASONING_STATE_FIELD).cloned() else {
             continue;
         };
-        let Some(state) = ReasoningState::from_extension(&extension) else {
-            continue;
-        };
-        state.restore_to_chat(message);
+        if let Some(state) = ReasoningState::from_extension(&extension) {
+            state.restore_to_chat(message);
+        }
         if let Some(object) = message.as_object_mut() {
             object.remove(REASONING_STATE_FIELD);
         }
@@ -222,6 +221,13 @@ fn restore_reasoning_state(value: &mut Value) -> bool {
 #[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn force_top_level_stream_true(bytes: &[u8]) -> Bytes {
+    if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object()) {
+        return Bytes::copy_from_slice(bytes);
+    }
+    force_top_level_stream_true_valid_object(bytes)
+}
+
+fn force_top_level_stream_true_valid_object(bytes: &[u8]) -> Bytes {
     let Some(object_start) = bytes.iter().position(|byte| !byte.is_ascii_whitespace()) else {
         return Bytes::copy_from_slice(bytes);
     };
